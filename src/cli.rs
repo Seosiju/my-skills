@@ -127,6 +127,12 @@ pub struct DoctorArgs {
     /// full validation, and the link probe
     #[arg(long)]
     pub quick: bool,
+    /// Remove stale install records from state
+    #[arg(long)]
+    pub prune_stale: bool,
+    /// Preview stale records without writing state (requires --prune-stale)
+    #[arg(long)]
+    pub dry_run: bool,
     /// Machine-readable output (v1)
     #[arg(long)]
     pub json: bool,
@@ -484,8 +490,15 @@ impl Command {
 pub fn run(cli: Cli) -> ExitCode {
     if let Some(command) = &cli.command {
         commands::set_json_errors(command.wants_json());
-        if cli.root.is_some() && matches!(command, Command::SetRoot(_) | Command::InitRegistry(_)) {
-            return commands::config_error(ROOT_WITH_SET_ROOT);
+        match command {
+            Command::Doctor(args) if args.dry_run && !args.prune_stale => {
+                // Report this usage error before checking an explicit root.
+                return commands::doctor::run(args);
+            }
+            Command::SetRoot(_) | Command::InitRegistry(_) if cli.root.is_some() => {
+                return commands::config_error(ROOT_WITH_SET_ROOT);
+            }
+            _ => {}
         }
     }
     crate::registry::root::set_explicit_root(cli.root);

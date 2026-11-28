@@ -13,9 +13,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::drive::link::LinkKind;
+use crate::drive::hosts;
+use crate::drive::link::{self, EntryKind, LinkKind};
 use crate::platform::paths;
-use crate::registry::manifest::InstallMode;
+use crate::registry::manifest::{self, CliOverrides, InstallMode, MANIFEST_FILE, Manifest};
 use crate::{Error, Result};
 
 #[path = "lock.rs"]
@@ -79,6 +80,80 @@ impl InstallRecord {
             paths::display_path(Path::new(&self.source))
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleReason {
+    UnsupportedHost,
+    MissingRegistry,
+    MissingSourceAndDestination,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleCandidate {
+    pub record: InstallRecord,
+    pub reason: StaleReason,
+    pub destination_exists: bool,
+}
+
+pub fn classify_stale(
+    record: &InstallRecord,
+    active_manifest: Option<&Manifest>,
+) -> Option<StaleReason> {
+    if let Some(active) = active_manifest.filter(|active| record.belongs_to(&active.skills_dir())) {
+        return classify_owned(record, active);
+    }
+
+    let source = Path::new(&record.source);
+    if let Some(parent) = source.parent() {
+        for ancestor in parent.ancestors() {
+            let candidate = ancestor.join(MANIFEST_FILE);
+            match fs::metadata(&candidate) {
+                Ok(meta) if meta.is_file() => {
+                    match manifest::load_manifest(ancestor, &CliOverrides::default()) {
+                        Err(_) => return None,
+                        Ok(owner) if record.belongs_to(&owner.skills_dir()) => {
+                            return classify_owned(record, &owner);
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    // Existing sources may belong to a registry whose skills root sits elsewhere.
+    match link::entry_kind(source) {
+        Ok(EntryKind::Missing) if !hosts::is_known_host(&record.host) => {
+            Some(StaleReason::UnsupportedHost)
+        }
+        Ok(EntryKind::Missing) => Some(StaleReason::MissingRegistry),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+fn classify_owned(record: &InstallRecord, owner: &Manifest) -> Option<StaleReason> {
+    if !hosts::is_known_host(&record.host) && !owner.targets.contains_key(&record.host) {
+        return Some(StaleReason::UnsupportedHost);
+    }
+    if owner.skills.contains_key(&record.skill) {
+        return None;
+    }
+    if matches!(
+        link::entry_kind(Path::new(&record.source)),
+        Ok(EntryKind::Missing)
+    ) && matches!(
+        link::entry_kind(Path::new(&record.destination)),
+        Ok(EntryKind::Missing)
+    ) {
+        return Some(StaleReason::MissingSourceAndDestination);
+    }
+    None
 }
 
 /// A record's source is always `<skills root>/<name>`. Compare its parent,
