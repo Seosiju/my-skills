@@ -273,7 +273,7 @@ and exits `1`.
     "ok": true,
     "blocked": false,
     "hosts": [
-      {"host": "claude", "action": "CREATE", "result": "created", "mode": "link"}
+      {"host": "claude", "action": "create", "result": "created", "mode": "link"}
     ]
   }
 }

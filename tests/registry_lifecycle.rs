@@ -39,7 +39,8 @@ mod registry_init {
         let readme = fs::read_to_string(fixture.registry.join("README.md")).unwrap();
         assert!(readme.contains("my-skills skills <name> --json"));
         assert!(readme.contains("my-skills sync --dry-run"));
-        assert!(readme.contains("my-skills sync --yes"));
+        assert!(readme.contains("my-skills sync\n"));
+        assert!(!readme.contains("my-skills sync --yes"));
         assert!(!readme.contains("my-skills resolve"));
         assert!(!readme.contains("my-skills install"));
         let manifest = fixture.config();
@@ -166,30 +167,26 @@ mod registry_init {
     }
 
     #[test]
-    fn seed_default_sync_requires_confirmation_for_custom_targets() {
+    fn seed_default_sync_applies_without_yes_for_custom_targets() {
         let fixture = Fixture::new();
         init(&fixture).arg("--no-git").assert().success();
         let local = fixture.registry.join("my-skills.local.toml");
         fs::write(local, "[targets.claude]\npath = \"custom/claude\"\n").unwrap();
-        fixture
-            .command()
-            .arg("sync")
-            .assert()
-            .code(2)
-            .stderr(predicate::str::contains("writes to multiple hosts"));
+        fixture.command().arg("sync").assert().success();
+        assert!(
+            fixture
+                .registry
+                .join("custom/claude/my-skills/SKILL.md")
+                .is_file()
+        );
     }
 
     #[test]
-    fn seed_default_sync_requires_confirmation_for_non_default_options() {
+    fn seed_default_sync_applies_without_yes_for_non_default_options() {
         let fixture = Fixture::new();
         init(&fixture).arg("--no-git").assert().success();
         for args in [&["sync", "--mode", "link"][..], &["sync", "--all"][..]] {
-            fixture
-                .command()
-                .args(args)
-                .assert()
-                .code(2)
-                .stderr(predicate::str::contains("writes to multiple hosts"));
+            fixture.command().args(args).assert().success();
         }
     }
 

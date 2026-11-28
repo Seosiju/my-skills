@@ -717,20 +717,20 @@ mod registry_import {
             .args(["example", "--enable", "--no-sync"])
             .assert()
             .success();
+        assert!(!fixture.host("codex").join("example").exists());
         fixture
             .command()
             .args(["sync", "example"])
             .assert()
-            .code(2)
-            .stderr(predicate::str::contains("--yes"));
-        assert!(!fixture.host("codex").join("example").exists());
+            .success()
+            .stdout(predicate::str::contains("unchanged: example -> claude"));
+        assert!(fixture.host("codex").join("example/SKILL.md").is_file());
+        // Legacy --yes remains accepted as a silent no-op.
         fixture
             .command()
             .args(["sync", "example", "--yes"])
             .assert()
-            .success()
-            .stdout(predicate::str::contains("unchanged: example -> claude"));
-        assert!(fixture.host("codex").join("example/SKILL.md").is_file());
+            .success();
     }
 
     #[test]

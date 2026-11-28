@@ -43,7 +43,6 @@ fn config_error_details(message: &str) -> (&'static str, Option<&'static str>) {
         | "--plan requires --from <host>"
         | "--plan cannot be combined with a skill name"
         | "import --from requires a skill name unless --plan is used"
-        | "import --from requires either --enable or --disable"
         | "enable requires a skill name"
         | "disable requires a skill name"
         | crate::cli::ROOT_WITH_SET_ROOT => ("usage", None),

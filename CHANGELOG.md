@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 This project follows a GitHub-first release flow. Git tags and GitHub Releases
 are the release source of truth while PyPI publishing remains undecided.
 
+## [1.5.2] - 2026-11-29
+
+### Changed
+
+- **"Google Drive" opt-out defaults for `new` and `import`:**
+  - `my-skills new <name>` now registers the skill as `enabled = true` and immediately connects it to all enabled hosts on this machine after releasing `EditLock` (opt-outs: `--disable` to register disabled without syncing, `--no-sync` to skip immediate linking).
+  - `my-skills import <path>` and `my-skills import --from <host> <skill>` now default new registrations to `enabled = true` (preserving already-registered skills' `enabled` state unless `--enable` or `--disable` is passed, and honoring `my-skills.local.toml` overrides) and immediately connect across enabled hosts unless `--disable` or `--no-sync` is passed. `import --from` no longer requires passing `--enable` or `--disable`.
+  - `new --json` and `import --json` include a `synced` summary object when immediate sync runs; if a host blocks or `state.json.lock` is busy, the canonical skill and manifest registration stay intact and the command exits `1` with actionable retry/resolution hints.
+- **Removed `--yes` friction on multi-host `sync`:**
+  - `my-skills sync` now applies directly across multiple hosts without requiring `--yes`. `--yes` remains accepted as a hidden backward-compatible no-op. `sync --dry-run` remains unchanged for previewing actions before writing, and JSON `applicable` is now `!blocked` (`needs_yes` removed).
+- **Tightened safety invariants:**
+  - Added canonical-path overlap protection (`CanonicalOverlap`) in both `plan_wanted` and `plan_prune` (closing a prune-overlap edge case where a host path resolving into `skills/` could affect canonical files).
+  - Non-forced `Remove` now re-verifies the managed link / installed hash at apply time before removing.
+- **Updated `skills/my-skills/` seed skill & documentation:** Reflected the Google Drive flow, removal of `--yes`, and the agent conflict-resolution protocol (`next_actions` → `diff --patch` → propose `--force` or `import --from --force`).
+
+### Added
+
+- **Agent-first `BLOCK` guidance (`next_actions`) and explicit per-skill `my-skills sync <skill...> --force`:**
+  - Every blocked item in `sync` (and immediate sync after `new`/`import`) now includes structured `next_actions` in JSON (`block_reasons[].next_actions`) and `hint:` lines in text output so agents can inspect `diff --patch` and propose the right resolution to the user.
+  - Added explicit per-skill `my-skills sync <skill...> --force` to atomically overwrite `DRIFTED`, `CONFLICT` (with an existing canonical directory), or `UNMANAGED` (outside canonical) host entries — or force-prune drifted connections — using backup-and-swap (invariants I2 & I6, including regular file backups).
+  - Bare `sync --force`, `--group` + `--force`, and `--force --check` exit `2` (`usage`). `--force` never overrides `FOREIGN`, `SHARED_DESTINATION` (including forced `Create` into shared directories), canonical overlaps, missing canonical skills (`BROKEN`), or inactive registries.
+
 ## [1.5.1] - 2026-11-29
 
 ### Changed
