@@ -1,23 +1,64 @@
 //! Environment, registry, and connection diagnostics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
 
 use crate::cli::DoctorArgs;
+use crate::commands::config_error;
 use crate::drive::hash;
 use crate::drive::link::{self, Created, EntryKind, LinkKind};
-use crate::drive::state::{self, InstallRecord, State};
+use crate::drive::state::{self, InstallRecord, StaleCandidate, StaleReason, State, StateLock};
 use crate::git::hooks::{self, Git, HookStatus};
 use crate::registry::catalog::{self, CatalogCost};
-use crate::registry::manifest::{self, InstallMode, Manifest, Skill};
+use crate::registry::manifest::{self, CliOverrides, InstallMode, Manifest, Skill};
 use crate::registry::root::{self, RootSource};
 use crate::registry::seeds;
-use crate::{check::validate, drive::hosts, drive::plan, platform::paths, update};
+use crate::{Error, check::validate, drive::hosts, drive::plan, platform::paths, update};
+
+#[derive(Serialize)]
+struct PruneStaleReport {
+    state_path: String,
+    dry_run: bool,
+    pruned: Vec<PrunedRecord>,
+    kept: usize,
+    leftover_paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PrunedRecord {
+    skill: String,
+    host: String,
+    mode: InstallMode,
+    source: String,
+    destination: String,
+    reason: StaleReason,
+    destination_exists: bool,
+}
+
+impl From<StaleCandidate> for PrunedRecord {
+    fn from(candidate: StaleCandidate) -> Self {
+        let StaleCandidate {
+            record,
+            reason,
+            destination_exists,
+        } = candidate;
+        Self {
+            skill: record.skill,
+            host: record.host,
+            mode: record.mode,
+            source: paths::display_path(Path::new(&record.source)),
+            destination: paths::display_path(Path::new(&record.destination)),
+            reason,
+            destination_exists,
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct Report {
@@ -151,10 +192,6 @@ impl ConnectionCounts {
     }
 }
 
-fn is_known_host(name: &str) -> bool {
-    hosts::ALL.iter().any(|host| host.name == name)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum SeedFreshness {
@@ -190,6 +227,12 @@ struct SkillFailure {
 }
 
 pub fn run(args: &DoctorArgs) -> ExitCode {
+    if args.dry_run && !args.prune_stale {
+        return config_error("doctor --dry-run requires --prune-stale");
+    }
+    if args.prune_stale {
+        return run_prune_stale(args);
+    }
     let report = Report::collect(args);
     if args.json {
         println!(
@@ -203,6 +246,123 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_prune_stale(args: &DoctorArgs) -> ExitCode {
+    let active_manifest = match root::resolve_root(None, false) {
+        Ok(resolution) => match manifest::load_manifest(&resolution.root, &CliOverrides::default())
+        {
+            Ok(manifest) => Some(manifest),
+            Err(err) => return config_error(err),
+        },
+        Err(err) if root::is_unconfigured(&err) => None,
+        Err(err) => return config_error(err),
+    };
+    let report = match PruneStaleReport::collect(args.dry_run, active_manifest.as_ref()) {
+        Ok(report) => report,
+        Err(err) => return config_error(err),
+    };
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("stale prune report is serializable")
+        );
+    } else {
+        report.print();
+    }
+    ExitCode::SUCCESS
+}
+
+impl PruneStaleReport {
+    fn collect(dry_run: bool, active_manifest: Option<&Manifest>) -> crate::Result<Self> {
+        let state_path = state::default_state_path();
+        let mut report = Self {
+            state_path: paths::display_path(&state_path),
+            dry_run,
+            pruned: Vec::new(),
+            kept: 0,
+            leftover_paths: Vec::new(),
+        };
+        match fs::metadata(&state_path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(report),
+            Err(err) => return Err(Error::io(&state_path, err)),
+        }
+
+        let _lock = (!dry_run)
+            .then(|| StateLock::acquire(&state_path))
+            .transpose()?;
+        let mut state = State::load(None)?;
+        report.pruned = state
+            .records()
+            .filter_map(|record| {
+                let reason = state::classify_stale(record, active_manifest)?;
+                let destination = Path::new(&record.destination);
+                let destination_exists =
+                    matches!(link::entry_kind(destination), Ok(kind) if kind != EntryKind::Missing);
+                Some(StaleCandidate {
+                    record: record.clone(),
+                    reason,
+                    destination_exists,
+                })
+            })
+            .map(PrunedRecord::from)
+            .collect();
+        report.kept = state.records().count() - report.pruned.len();
+        report.leftover_paths = report
+            .pruned
+            .iter()
+            .filter(|record| record.destination_exists)
+            .map(|record| record.destination.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        if !dry_run && !report.pruned.is_empty() {
+            for record in &report.pruned {
+                state.remove(&record.skill, &record.host);
+            }
+            state.save()?;
+        }
+        Ok(report)
+    }
+
+    fn print(&self) {
+        let heading = match (self.dry_run, self.pruned.is_empty()) {
+            (true, true) => "Dry run — no stale records found in",
+            (false, true) => "No stale records found in",
+            (true, false) => "Dry run — would prune",
+            (false, false) => "Pruned",
+        };
+        if self.pruned.is_empty() {
+            println!("{heading} {} (kept {}).", self.state_path, self.kept);
+            return;
+        }
+
+        println!(
+            "{heading} {} stale record(s) from {} (kept {}):",
+            self.pruned.len(),
+            self.state_path,
+            self.kept,
+        );
+        for record in &self.pruned {
+            let reason = match record.reason {
+                StaleReason::UnsupportedHost => "unsupported_host",
+                StaleReason::MissingRegistry => "missing_registry",
+                StaleReason::MissingSourceAndDestination => "missing_source_and_destination",
+            };
+            println!("  - {} / {} ({reason})", record.host, record.skill);
+        }
+        if !self.leftover_paths.is_empty() {
+            println!("Leftover host entries on disk (not deleted by --prune-stale):");
+            for path in &self.leftover_paths {
+                println!("  {path}");
+            }
+        }
+        if self.dry_run {
+            println!("Nothing written. Re-run without --dry-run to apply.");
+        }
     }
 }
 
@@ -833,7 +993,7 @@ impl Connections {
                 Some(root) => {
                     let mut other = ConnectionCounts::default();
                     for record in state.records() {
-                        if record.belongs_to(root) && is_known_host(&record.host) {
+                        if record.belongs_to(root) && hosts::is_known_host(&record.host) {
                             report.counts.count(record);
                             by_host
                                 .entry(record.host.clone())

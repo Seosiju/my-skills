@@ -650,6 +650,33 @@ mod manifest_state_data {
     }
 
     #[test]
+    fn saving_state_in_place_strips_legacy_audit_fields_and_preserves_all_v1_fields() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let mut expected: Value = serde_json::from_slice(LEGACY_STATE).unwrap();
+        expected["installs"][0]["link_kind"] = json!("symlink");
+        expected["installs"][1]["fallback_reason"] = json!("fixture fallback");
+        fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+
+        let state = State::load(Some(&path)).unwrap();
+        state.save().unwrap();
+
+        for record in expected["installs"].as_array_mut().unwrap() {
+            for field in [
+                "last_audit_at",
+                "last_audit_result_hash",
+                "audit_profile",
+                "audit_threshold",
+            ] {
+                assert!(record.as_object_mut().unwrap().remove(field).is_some());
+            }
+        }
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+        assert_eq!(State::load(Some(&path)).unwrap(), state);
+    }
+
+    #[test]
     fn state_ignores_unknown_fields_defaults_legacy_metadata_and_keeps_new_fields() {
         let root = tempdir().unwrap();
         let path = root.path().join("state.json");
