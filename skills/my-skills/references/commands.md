@@ -12,6 +12,12 @@
 - `my-skills diff <name> --host <host> --patch --json` compares a connection
   to its canonical source. Exit 0 means a match and 1 means a difference
   or missing connection.
+- `my-skills doctor --prune-stale [--dry-run] [--json]` removes stale records
+  (`unsupported_host`, `missing_registry`, `missing_source_and_destination`)
+  from `state.json` without touching files on disk. Always preview with
+  `--dry-run` first (and mount removable/external registries first so they do
+  not look like `missing_registry`); any pruned record whose host file still
+  exists is reported in `leftover_paths`.
 - Save SKILL.md in UTF-8 without a BOM. Use the directory name (lowercase
   letters, digits, single hyphens, up to 64 characters) for `name` and a
   description of up to 1,024 characters in YAML frontmatter.

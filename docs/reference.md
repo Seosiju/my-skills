@@ -20,7 +20,7 @@ Detailed reference for commands, registry lookup, install modes, safety checks, 
 | `my-skills hooks <install\|uninstall\|status>` | Install, remove, or inspect the registry's managed Git hooks (`--dry-run` on `install`/`uninstall`). |
 | `my-skills data-path <SKILL>` | Print a skill's machine-local data folder (`--create` to create it). |
 | `my-skills update` | Update the `my-skills` binary from GitHub Releases (`--check`, `--dry-run`, `--channel stable\|main`). |
-| `my-skills doctor` | Check your environment, hosts, active registry, Git hooks, and manifest (`--quick`, `--no-update-check`, `--json`). |
+| `my-skills doctor` | Check your environment, hosts, active registry, Git hooks, and manifest, or clean stale records from `state.json` (`--quick`, `--no-update-check`, `--prune-stale`, `--dry-run`, `--json`). |
 | `my-skills` (no command) | Print help. With no registry set up yet, also print the two ways to start: `init-registry`, or clone and `bootstrap`. |
 
 Invoking a command removed in v1.5.0 (`install`, `uninstall`, `convert`, `status`, `share`, `resolve`) exits `2` and prints its replacement.
@@ -374,6 +374,35 @@ Use `--no-update-check` or set `MY_SKILLS_NO_UPDATE_CHECK=1` to skip only the
 network lookup. If diagnostics find an invalid manifest, doctor exits `1` with
 the health report.
 
+### Pruning stale state records (`doctor --prune-stale`)
+
+Run `my-skills doctor --prune-stale [--dry-run] [--json]` to remove provably
+stale records from `state.json` without running the normal diagnostics report.
+A record is pruned only when its owning registry is confirmed dead or removed:
+
+- `unsupported_host`: the host is not a built-in host and is not configured as
+  a target in the owning manifest (disabled custom targets without a `path` are
+  ignored when loading a manifest and also classify as `unsupported_host`).
+- `missing_registry`: no live registry owns the record's `source` and the
+  recorded `source` path no longer exists on disk.
+- `missing_source_and_destination`: the owning registry exists, the skill is no
+  longer registered in its manifest, and both `source` and `destination` are
+  missing on disk.
+
+`doctor --prune-stale` acquires `state.json.lock` only when applying (never on
+`--dry-run`) and skips rewriting `state.json` when no stale records are found.
+It **never** deletes host files or symlinks on disk; any pruned record whose
+destination still exists is listed in `leftover_paths` (JSON) and printed under
+`Leftover host entries on disk` (text) for manual review. Records belonging to
+other live registries (or to an unreadable manifest) are preserved. Mount
+external or removable registries before running `--prune-stale` — or preview
+with `--dry-run` first — because an unmounted path appears missing on disk and
+classifies as `missing_registry`. Passing `--dry-run` without `--prune-stale`
+exits `2` (`usage`). JSON returns `{state_path, dry_run, pruned, kept,
+leftover_paths}`, where each `pruned` entry has `{skill, host, mode, source,
+destination, reason, destination_exists}`. Rewriting `state.json` also discards
+any legacy `audit` fields left over from pre-v1.4 state files.
+
 ## Link or copy
 
 New registries connect skills using links by default (symlinks on macOS and Linux, directory junctions on Windows). With a link, edits to `skills/<name>/` show up in every linked agent right away, and pruning removes only the link.
@@ -416,7 +445,7 @@ my-skills sync --host codex --mode link
 - **Locally edited copies are protected by default.** If you edit a copied skill inside a host folder, `sync` flags it and leaves your edits untouched unless you explicitly run `my-skills sync <SKILL> --force`.
 - **Failed installs roll back.** Each write stages in a temporary folder and swaps into place. If the swap or saving the install state fails, `my-skills` rolls back so you can fix the cause and re-run cleanly. When a committed update, conversion, removal, or `import` succeeds but deleting the temporary backup fails, `my-skills` prints a `warning: cleanup could not remove ...` diagnostic to stderr and keeps the committed result.
 - **Staged copy snapshots, late-edit protection, and shared destinations.** Copy installs, refreshes, link fallbacks, and `link` → `copy` conversions validate and stage from one private check snapshot per skill onto the destination volume. If the canonical skill is edited after the snapshot is taken, the originally checked bytes are installed and the copy is left `STALE`. Updates and conversions away from copy mode also re-hash the installed host directory immediately before moving it aside; if a late host edit changed the digest, that item returns `CONFLICT` (exit `1`), preserves the host edit, and leaves its record untouched. Compatible shared-destination copy aliases across hosts apply once and record all hosts, while incompatible mode aliases isolate and block only that conflicting group. Single-host `sync` blocks with `SHARED_DESTINATION` (`shared_destination`, exit `1`) before writing if a planned `Remove`, `Update`, or `Convert` would alter or delete an entry shared by an unselected recorded peer; pruning one peer while another keeps or refreshes the shared entry succeeds and leaves the shared tree intact until the last peer is removed.
-- **Writer locking (`state.json.lock` and `root.lock`).** Writing commands (`sync`, `bootstrap`, `import --from`, and hook-triggered sync) serialize on `state.json.lock` beside `state.json` (`import --from` acquires `my-skills.toml.edit-lock` first, then `state.json.lock`). After about one second of contention, stderr prints `Waiting for another my-skills command to finish...` once. The wait is capped at 30 seconds; on timeout, writers fail with `error: state is busy: <path>` and exit `2` (`state_busy` in JSON), while `post-*` Git hooks warn on stderr and exit `0` so Git finishes. Implicit active-root writes re-check eligibility under `root.lock` after acquiring `state.json.lock` so a newer `set-root` selection is preserved with a stderr note; explicit `set-root` propagates `root.lock` and write errors (exit `2`). The `MY_SKILLS_STATE_LOCK_TIMEOUT_MS` environment variable is test-only and overrides the wait up to 30 seconds. Readers stay unlocked.
+- **Writer locking (`state.json.lock` and `root.lock`).** Writing commands (`sync`, `bootstrap`, `import --from`, `doctor --prune-stale`, and hook-triggered sync) serialize on `state.json.lock` beside `state.json` (`import --from` acquires `my-skills.toml.edit-lock` first, then `state.json.lock`). After about one second of contention, stderr prints `Waiting for another my-skills command to finish...` once. The wait is capped at 30 seconds; on timeout, writers fail with `error: state is busy: <path>` and exit `2` (`state_busy` in JSON), while `post-*` Git hooks warn on stderr and exit `0` so Git finishes. Implicit active-root writes re-check eligibility under `root.lock` after acquiring `state.json.lock` so a newer `set-root` selection is preserved with a stderr note; explicit `set-root` propagates `root.lock` and write errors (exit `2`). The `MY_SKILLS_STATE_LOCK_TIMEOUT_MS` environment variable is test-only and overrides the wait up to 30 seconds. Readers stay unlocked.
 
 Install state is stored locally per machine (under `$XDG_STATE_HOME` or `~/.local/state/my-skills/`) and is never committed to Git.
 

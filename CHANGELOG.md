@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 This project follows a GitHub-first release flow. Git tags and GitHub Releases
 are the release source of truth while PyPI publishing remains undecided.
 
+## [1.5.3] - 2026-11-29
+
+First GitHub Release since `v1.5.0` — also ships the `1.5.1` (public seed cleanup, `doctor` seed freshness) and `1.5.2` (opt-out `new`/`import` immediate sync, `--yes` removal, structured `BLOCK` `next_actions`, per-skill `sync <skill...> --force`) changes below.
+
+### Added
+
+- **Safe stale state cleanup (`my-skills doctor --prune-stale`):**
+  - Added `my-skills doctor --prune-stale [--dry-run] [--json]` to prune provably stale records from `state.json` (`unsupported_host`, `missing_registry`, `missing_source_and_destination`) under `state.json.lock` (unlocked on `--dry-run`, no-op without rewriting when 0 stale records are found).
+  - Never deletes host files or symlinks on disk; pruned records whose destination still exists are reported in `leftover_paths` (JSON) and `Leftover host entries on disk` (text).
+  - Fail-safe preservation for live registries: records owned by other live registries (including custom `skills_dir` layouts and unreadable manifests) or still-registered skills are kept untouched. Passing `--dry-run` without `--prune-stale` exits `2` (`usage`).
+- **Legacy state hygiene coverage:** Added regression tests confirming pre-v1.4 `audit` fields in `state.json` are safely ignored on load and discarded when state is rewritten.
+
 ## [1.5.2] - 2026-11-29
 
 ### Changed
