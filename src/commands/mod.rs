@@ -36,11 +36,13 @@ fn config_error_details(message: &str) -> (&'static str, Option<&'static str>) {
         "sync --json is not supported with --check; use --dry-run --json" => {
             ("usage", Some("Use --dry-run --json to request a plan."))
         }
-        "import requires a source path unless --from is used"
+        "sync --force cannot be combined with --check"
+        | "sync --force cannot be combined with --group; name the specific skill(s)"
+        | "sync --force requires one or more explicit skill names"
+        | "import requires a source path unless --from is used"
         | "--plan requires --from <host>"
         | "--plan cannot be combined with a skill name"
         | "import --from requires a skill name unless --plan is used"
-        | "import --from requires either --enable or --disable"
         | "enable requires a skill name"
         | "disable requires a skill name"
         | crate::cli::ROOT_WITH_SET_ROOT => ("usage", None),

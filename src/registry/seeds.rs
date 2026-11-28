@@ -101,16 +101,17 @@ Install the public Rust `my-skills` CLI using the release installer for your
 platform. See the [tool repo README](https://github.com/Seosiju/my-skills/tree/main#install-the-cli).
 Run `my-skills --version` to check the installation.
 
-Return to this registry. Create a draft with `my-skills new <name>` or edit
-canonical skills under `skills/<name>/SKILL.md` (run `my-skills skills <name> --json`
-to read its `canonical_path`), then preview (`--dry-run` or `--dry-run --json`
-for agents) and apply. Add `--yes` after reviewing a plan for multiple hosts.
+Return to this registry. Create a skill with `my-skills new <name>` (it enables
+and connects the skill right away) or edit canonical skills under
+`skills/<name>/SKILL.md` (run `my-skills skills <name> --json` to read its
+`canonical_path`). Preview changes with `--dry-run` (or `--dry-run --json` for
+agents) and reconcile with `my-skills sync`.
 
 ```bash
 my-skills skills
-my-skills new my-skill
-my-skills sync --dry-run
-my-skills sync --yes
+my-skills new my-skill    # creates, enables, and connects immediately
+my-skills sync --dry-run  # preview changes before applying
+my-skills sync
 my-skills hooks status    # init-registry installed the hooks: check on commit, sync after
 ```
 

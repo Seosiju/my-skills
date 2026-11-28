@@ -39,7 +39,8 @@ mod registry_init {
         let readme = fs::read_to_string(fixture.registry.join("README.md")).unwrap();
         assert!(readme.contains("my-skills skills <name> --json"));
         assert!(readme.contains("my-skills sync --dry-run"));
-        assert!(readme.contains("my-skills sync --yes"));
+        assert!(readme.contains("my-skills sync\n"));
+        assert!(!readme.contains("my-skills sync --yes"));
         assert!(!readme.contains("my-skills resolve"));
         assert!(!readme.contains("my-skills install"));
         let manifest = fixture.config();
@@ -166,30 +167,26 @@ mod registry_init {
     }
 
     #[test]
-    fn seed_default_sync_requires_confirmation_for_custom_targets() {
+    fn seed_default_sync_applies_without_yes_for_custom_targets() {
         let fixture = Fixture::new();
         init(&fixture).arg("--no-git").assert().success();
         let local = fixture.registry.join("my-skills.local.toml");
         fs::write(local, "[targets.claude]\npath = \"custom/claude\"\n").unwrap();
-        fixture
-            .command()
-            .arg("sync")
-            .assert()
-            .code(2)
-            .stderr(predicate::str::contains("writes to multiple hosts"));
+        fixture.command().arg("sync").assert().success();
+        assert!(
+            fixture
+                .registry
+                .join("custom/claude/my-skills/SKILL.md")
+                .is_file()
+        );
     }
 
     #[test]
-    fn seed_default_sync_requires_confirmation_for_non_default_options() {
+    fn seed_default_sync_applies_without_yes_for_non_default_options() {
         let fixture = Fixture::new();
         init(&fixture).arg("--no-git").assert().success();
         for args in [&["sync", "--mode", "link"][..], &["sync", "--all"][..]] {
-            fixture
-                .command()
-                .args(args)
-                .assert()
-                .code(2)
-                .stderr(predicate::str::contains("writes to multiple hosts"));
+            fixture.command().args(args).assert().success();
         }
     }
 
@@ -513,7 +510,7 @@ mod w16_new {
     }
 
     #[test]
-    fn text_output_creates_a_disabled_draft_and_lists_the_next_steps() {
+    fn text_output_creates_an_enabled_draft_syncs_and_lists_the_next_steps() {
         let fixture = fixture();
         let dir = fixture.canonical("draft");
         let path = dir.join("SKILL.md");
@@ -533,12 +530,17 @@ mod w16_new {
             "{text}"
         );
         assert!(
+            text.contains("registered draft in my-skills.toml (enabled)"),
+            "{text}"
+        );
+        assert!(text.contains("created: draft -> claude"), "{text}");
+        assert!(text.contains("created: draft -> codex"), "{text}");
+        assert!(
             text.contains(&format!("1. Edit {}", display_path(&path))),
             "{text}"
         );
-        assert!(text.contains("2. my-skills enable draft"), "{text}");
         assert!(
-            text.contains("3. my-skills sync draft --dry-run --json, then commit"),
+            text.contains("2. git commit & push when ready to share with other machines"),
             "{text}"
         );
 
@@ -551,8 +553,11 @@ mod w16_new {
         );
         let config = fixture.config();
         let section = config["skills"]["draft"].as_table().unwrap();
-        assert_eq!(section["enabled"].as_bool(), Some(false));
+        assert_eq!(section["enabled"].as_bool(), Some(true));
         assert!(!section.contains_key("group") && !section.contains_key("hosts"));
+        // Immediate sync connected both enabled hosts.
+        assert!(fixture.host("claude").join("draft/SKILL.md").is_file());
+        assert!(fixture.host("codex").join("draft/SKILL.md").is_file());
         // The existing registration and the hand-written targets are untouched.
         assert_eq!(config["skills"]["alpha"]["enabled"].as_bool(), Some(true));
         assert!(config["targets"]["claude"]["path"].is_str());
@@ -581,20 +586,38 @@ mod w16_new {
         let dir = fixture.canonical("drafty");
         let path = dir.join("SKILL.md");
         assert_eq!(
-            result,
-            json!({
-                "registry": {"path": display_path(&fixture.registry), "source": "env"},
-                "skill": "drafty", "enabled": false, "group": "lab",
-                "hosts": ["claude", "codex"],
-                "canonical_dir": display_path(&dir), "canonical_path": display_path(&path),
-                "created": [display_path(&dir), display_path(&path)],
-                "next": [
-                    format!("Edit {}", display_path(&path)),
-                    "my-skills enable drafty",
-                    "my-skills sync drafty --dry-run --json, then commit",
-                ],
-            })
+            result["registry"],
+            json!({"path": display_path(&fixture.registry), "source": "env"})
         );
+        assert_eq!(result["skill"], "drafty");
+        assert_eq!(result["enabled"], true);
+        assert_eq!(result["group"], "lab");
+        assert_eq!(result["hosts"], json!(["claude", "codex"]));
+        assert_eq!(result["canonical_dir"], display_path(&dir));
+        assert_eq!(result["canonical_path"], display_path(&path));
+        assert_eq!(
+            result["created"],
+            json!([display_path(&dir), display_path(&path)])
+        );
+        assert_eq!(
+            result["next"],
+            json!([
+                format!("Edit {}", display_path(&path)),
+                "git commit & push when ready to share with other machines",
+            ])
+        );
+        assert_eq!(result["synced"]["ok"], true);
+        assert_eq!(result["synced"]["blocked"], false);
+        assert!(result["synced"].get("error").is_none());
+        let synced_hosts = result["synced"]["hosts"].as_array().unwrap();
+        assert_eq!(synced_hosts.len(), 2, "{result}");
+        for (entry, expected_host) in synced_hosts.iter().zip(["claude", "codex"]) {
+            assert_eq!(entry["host"], expected_host);
+            assert_eq!(entry["action"], "create");
+            assert_eq!(entry["result"], "created");
+            assert!(matches!(entry["mode"].as_str(), Some("link" | "copy")));
+        }
+
         let section = fixture.config()["skills"]["drafty"].clone();
         assert_eq!(section["group"].as_str(), Some("lab"));
         let hosts: Vec<_> = section["hosts"]
@@ -604,16 +627,20 @@ mod w16_new {
             .map(|host| host.as_str().unwrap())
             .collect();
         assert_eq!(hosts, ["claude", "codex"]);
-        assert_eq!(section["enabled"].as_bool(), Some(false));
+        assert_eq!(section["enabled"].as_bool(), Some(true));
+        assert!(fixture.host("claude").join("drafty/SKILL.md").is_file());
+        assert!(fixture.host("codex").join("drafty/SKILL.md").is_file());
 
         // No group or hosts: the keys are null and empty in JSON.
         let plain = new_json(&fixture, &["plain"], 0);
         assert_eq!(plain["group"], Value::Null);
         assert_eq!(plain["hosts"], json!([]));
+        assert_eq!(plain["enabled"], true);
+        assert_eq!(plain["synced"]["ok"], true);
     }
 
     #[test]
-    fn the_new_skill_passes_validate_and_is_a_listed_disabled_skill() {
+    fn the_new_skill_passes_validate_and_is_a_listed_enabled_skill() {
         let fixture = fixture();
         fixture
             .command()
@@ -650,7 +677,12 @@ mod w16_new {
             .assert()
             .success();
         let rows: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(rows["skills"][0]["enabled"], false, "{rows}");
+        assert_eq!(rows["skills"][0]["enabled"], true, "{rows}");
+        assert_eq!(
+            rows["skills"][0]["status"],
+            json!({"claude": "FRESH", "codex": "FRESH"}),
+            "{rows}"
+        );
     }
 
     #[test]
@@ -662,13 +694,16 @@ mod w16_new {
         assert_eq!(result["dry_run"], true);
         assert_eq!(result["skill"], "draft");
         assert_eq!(result["group"], "lab");
-        assert_eq!(result["enabled"], false);
+        assert_eq!(result["enabled"], true);
+        assert!(result.get("synced").is_none());
         assert_eq!(
             result["canonical_path"],
             display_path(&fixture.canonical("draft").join("SKILL.md"))
         );
         assert_eq!(tree(&fixture.registry), before);
         assert_eq!(fs::read(fixture.manifest()).unwrap(), manifest);
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.state().exists());
 
         fixture
             .command()
@@ -676,16 +711,199 @@ mod w16_new {
             .assert()
             .success()
             .stdout(contains("Dry run"))
-            .stdout(contains("would create:"));
+            .stdout(contains("would create:"))
+            .stdout(contains("would register draft in my-skills.toml (enabled)"))
+            .stdout(contains("would sync to: claude, codex"));
         assert_eq!(tree(&fixture.registry), before);
+        assert!(!fixture.host("claude").exists());
         assert!(
             !fixture.config()["skills"]
                 .as_table()
                 .unwrap()
                 .contains_key("draft")
         );
-        // A real write never reports dry_run.
-        assert!(new_json(&fixture, &["draft"], 0).get("dry_run").is_none());
+        // A real write never reports dry_run and includes synced.
+        let real = new_json(&fixture, &["draft"], 0);
+        assert!(real.get("dry_run").is_none());
+        assert_eq!(real["synced"]["ok"], true);
+    }
+
+    #[test]
+    fn new_disable_registers_disabled_and_skips_sync() {
+        let fixture = fixture();
+        fixture
+            .command()
+            .args(["new", "draft", "--disable", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(contains(
+                "would register draft in my-skills.toml (disabled)",
+            ))
+            .stdout(contains("would sync: skipped (disabled)"));
+        assert!(!fixture.canonical("draft").exists());
+
+        let path = fixture.canonical("draft").join("SKILL.md");
+        let output = fixture
+            .command()
+            .args(["new", "draft", "--disable"])
+            .assert()
+            .success()
+            .stderr("");
+        let text = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+        assert!(
+            text.contains("registered draft in my-skills.toml (disabled)"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("1. Edit {}", display_path(&path))));
+        assert!(text.contains("2. my-skills enable draft"), "{text}");
+        assert!(text.contains("3. my-skills sync draft"), "{text}");
+        assert_eq!(
+            fixture.config()["skills"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.host("codex").exists());
+        assert!(!fixture.state().exists());
+
+        let result = new_json(&fixture, &["draft-json", "--disable"], 0);
+        assert_eq!(result["enabled"], false);
+        assert!(result.get("synced").is_none());
+        assert_eq!(
+            result["next"],
+            json!([
+                format!(
+                    "Edit {}",
+                    display_path(&fixture.canonical("draft-json").join("SKILL.md"))
+                ),
+                "my-skills enable draft-json",
+                "my-skills sync draft-json",
+            ])
+        );
+    }
+
+    #[test]
+    fn new_no_sync_registers_enabled_and_skips_sync() {
+        let fixture = fixture();
+        fixture
+            .command()
+            .args(["new", "draft", "--no-sync", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(contains("would register draft in my-skills.toml (enabled)"))
+            .stdout(contains("would sync: skipped (--no-sync)"));
+
+        let result = new_json(&fixture, &["draft", "--no-sync"], 0);
+        assert_eq!(result["enabled"], true);
+        assert!(result.get("synced").is_none());
+        assert_eq!(
+            result["next"],
+            json!([
+                format!(
+                    "Edit {}",
+                    display_path(&fixture.canonical("draft").join("SKILL.md"))
+                ),
+                "my-skills sync draft",
+            ])
+        );
+        assert_eq!(
+            fixture.config()["skills"]["draft"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(fixture.canonical("draft").join("SKILL.md").is_file());
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.host("codex").exists());
+        assert!(!fixture.state().exists());
+    }
+
+    #[test]
+    fn new_partial_block_keeps_canonical_and_registration_and_exits_1() {
+        let fixture = fixture();
+        // Pre-populate an unmanaged directory at claude/blocked-draft.
+        let unmanaged = fixture.host("claude").join("blocked-draft");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("notes.txt"), "keep mine").unwrap();
+
+        let result = new_json(&fixture, &["blocked-draft"], 1);
+        assert_eq!(result["skill"], "blocked-draft");
+        assert_eq!(result["enabled"], true);
+        assert_eq!(result["synced"]["ok"], false);
+        assert_eq!(result["synced"]["blocked"], true);
+        let hosts = result["synced"]["hosts"].as_array().unwrap();
+        let claude = hosts.iter().find(|h| h["host"] == "claude").unwrap();
+        let codex = hosts.iter().find(|h| h["host"] == "codex").unwrap();
+        assert_eq!(claude["result"], "blocked");
+        assert!(
+            claude["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not managed by my-skills")
+        );
+        assert_eq!(codex["result"], "created");
+
+        // Canonical skill, manifest registration, unmanaged claude dir, and codex link all intact.
+        assert!(
+            fixture
+                .canonical("blocked-draft")
+                .join("SKILL.md")
+                .is_file()
+        );
+        assert_eq!(
+            fixture.config()["skills"]["blocked-draft"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read_to_string(unmanaged.join("notes.txt")).unwrap(),
+            "keep mine"
+        );
+        assert!(
+            fixture
+                .host("codex")
+                .join("blocked-draft/SKILL.md")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn new_with_busy_state_lock_keeps_canonical_and_registration_and_exits_1() {
+        use fs4::FileExt;
+
+        let fixture = fixture();
+        let lock_path = fixture.state().with_file_name("state.json.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        FileExt::lock(&lock_file).unwrap();
+
+        let output = fixture
+            .command()
+            .env("MY_SKILLS_STATE_LOCK_TIMEOUT_MS", "0")
+            .args(["new", "busy-draft", "--json"])
+            .assert()
+            .code(1);
+        drop(lock_file);
+
+        // Must be a single valid JSON document with retry hint in synced.error.
+        let result: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(result["skill"], "busy-draft");
+        assert_eq!(result["enabled"], true);
+        assert_eq!(result["synced"]["ok"], false);
+        assert_eq!(result["synced"]["blocked"], true);
+        let error = result["synced"]["error"].as_str().unwrap();
+        assert!(error.contains("state is busy"), "{error}");
+        assert!(
+            error.contains("retry with 'my-skills sync busy-draft'"),
+            "{error}"
+        );
+        assert!(fixture.canonical("busy-draft").join("SKILL.md").is_file());
+        assert_eq!(
+            fixture.config()["skills"]["busy-draft"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(!fixture.registry.join("my-skills.toml.edit-lock").exists());
     }
 
     fn assert_conflict(fixture: &Fixture, args: &[&str], needle: &str) {

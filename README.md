@@ -54,7 +54,7 @@ hooks.
 ```bash
 my-skills init-registry
 my-skills sync --dry-run      # see what will be connected
-my-skills sync --yes          # connect the skills to your agents
+my-skills sync                # connect the skills to your agents
 ```
 
 Already have a registry on another machine? Clone it and connect it:
@@ -70,18 +70,18 @@ Run `my-skills` with no command at any time to see these steps again.
 
 ## Everyday use
 
-Add a skill: create a draft, edit its `SKILL.md`, enable it, then connect it.
+Add a skill: `new` creates `SKILL.md`, enables it, and connects it to your
+agents right away.
 
 ```bash
 my-skills new my-skill --description "Short summary of when to use this skill"
-# edit skills/my-skill/SKILL.md
-my-skills enable my-skill
-my-skills sync my-skill --dry-run
-my-skills sync my-skill --yes
+# edit skills/my-skill/SKILL.md — linked agents see changes immediately
 ```
 
 Already have a skill folder on disk or inside an agent folder? Import it with
-`my-skills import <directory>` or `my-skills import --from <host> --plan`.
+`my-skills import <directory>` or `my-skills import --from <host> --plan`
+(new imports are enabled and connected automatically; pass `--disable` or
+`--no-sync` to opt out).
 
 See what you have and where it is connected:
 
@@ -94,11 +94,13 @@ Turn a skill off, then apply the change:
 
 ```bash
 my-skills disable my-skill
-my-skills sync --yes
+my-skills sync --dry-run      # preview before applying
+my-skills sync
 ```
 
 Add `--dry-run` to see what a command would do without changing anything.
-Commands that write to more than one agent ask for `--yes`.
+When a host folder has local edits or an unmanaged conflict, `sync` stops and
+prints the next commands to inspect or resolve it.
 
 Registry owners are responsible for skill security. Use dedicated tools such as gitleaks or GitHub secret scanning to check for exposed credentials.
 

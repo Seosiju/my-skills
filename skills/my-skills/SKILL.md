@@ -20,31 +20,39 @@ Keep account settings and secrets under `my-skills data-path <name>`.
 
 - List skills and host states with `my-skills skills [name...] --json`.
   Statuses are uppercase in JSON: `FRESH` (current), `STALE` (needs refresh), `DRIFTED` (locally edited), `CONFLICT` (both sides edited), `FOREIGN` (another registry), `MISSING` (not connected), and `UNSUPPORTED` (excluded; `-` in tables).
-- Create a disabled draft with `my-skills new <name> [--host <host>]`, or use
-  `my-skills import <directory>` for an existing skill.
-- Find host-local candidates with `my-skills import --from <host> --plan --json`.
-  Preview the selected import with `--enable` or `--disable` and `--dry-run`.
-- Use `my-skills enable <name>` or `my-skills disable <name>` to change the
-  manifest. Sync or let the Git hooks reconcile connections.
+- Create a skill with `my-skills new <name> [--host <host>]`, or import one with
+  `my-skills import <directory>` or `my-skills import --from <host> <name>`.
+  New skills register as `enabled = true` and connect immediately on this
+  machine. Use `--disable` to register disabled or `--no-sync` to skip syncing.
+- Find host-local candidates with `my-skills import --from <host> --plan --json`,
+  then preview an import with `--dry-run --json`.
+- Use `my-skills enable <name>` or `my-skills disable <name>` to toggle the
+  manifest, then sync or let Git hooks reconcile connections.
 - Run `my-skills validate <name> --json` after editing. Report display warnings
   so the owner can decide whether to change the canonical content.
-- Inspect a connection with `my-skills diff <name> --host <host> --patch`.
 
-## Apply changes
+## Apply changes and resolve conflicts
 
-Links show canonical edits immediately. Git registries use hooks to validate
-commits and refresh host connections. Follow the registry owner's Git workflow.
-For manual reconciliation, select the current or requested host and preview.
+Links show canonical edits immediately. Git commit and push back up changes and
+sync other machines via hooks; local linking does not wait for a commit. For
+manual reconciliation, `my-skills sync` applies directly (preview first with
+`--dry-run --json` when needed):
 
 ```bash
-my-skills sync <name> --host <host> --dry-run --json
-my-skills sync <name> --host <host> --json
+my-skills sync <name> --dry-run --json
+my-skills sync <name> --json
 ```
 
-Review the actions, including removals, and `applicable` before applying. If
-blocked, inspect `block_reasons`. Use `--host all` for explicit cross-host
-requests. Never add `--yes` to a multi-host write without the user's approval
-of that specific plan.
+When `sync` (or immediate sync after `new`/`import`) reports `BLOCKED`:
+
+1. Inspect `block_reasons[].next_actions` in JSON (or `hint:` lines in text).
+2. Run `my-skills diff <name> --host <host> --patch` to inspect the actual change.
+3. Propose the right option to the user before running a forced write:
+   - `my-skills sync <name> --host <host> --force` to overwrite the host entry
+     from canonical (for `DRIFTED`, `CONFLICT`, `UNMANAGED`; never overrides
+     `FOREIGN`, `SHARED_DESTINATION`, or missing/overlapping canonical paths).
+   - `my-skills import --from <host> <name> --force` to save host edits back
+     into canonical (when the host entry is a real folder).
 
 If skills are missing after delivery, restart Claude Code or open a new
 Antigravity CLI session and use `/skills`. Codex usually detects changes

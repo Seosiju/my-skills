@@ -95,6 +95,22 @@ impl Action {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Unmanaged,
+    CanonicalOverlap,
+    DriftedCopy,
+    DriftedLink,
+    ConflictCopy,
+    DriftedPrune,
+    MissingCanonical,
+    MismatchedDestination,
+    Foreign,
+    SharedDestination,
+    SharedModeConflict,
+    SharedIncompatible,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
     pub skill: String,
@@ -108,6 +124,8 @@ pub struct PlanItem {
     pub mode: InstallMode,
     /// Canonical hash when planning computed it (copy paths only).
     pub source_hash: Option<String>,
+    pub forced: bool,
+    pub block_kind: Option<BlockKind>,
 }
 
 impl PlanItem {
@@ -129,12 +147,32 @@ impl PlanItem {
             reason: reason.to_string(),
             mode,
             source_hash: None,
+            forced: false,
+            block_kind: None,
         }
     }
 
     fn with_hash(mut self, hash: Option<String>) -> Self {
         self.source_hash = hash;
         self
+    }
+
+    fn blocked(mut self, kind: BlockKind) -> Self {
+        self.block_kind = Some(kind);
+        self
+    }
+
+    fn set_shared_block(&mut self, action: Action, kind: BlockKind, reason: &str) {
+        if matches!(
+            self.block_kind,
+            Some(BlockKind::CanonicalOverlap | BlockKind::Foreign)
+        ) {
+            return;
+        }
+        self.action = action;
+        self.reason = reason.into();
+        self.forced = false;
+        self.block_kind = Some(kind);
     }
 
     fn block_foreign(source: PathBuf, record: &InstallRecord) -> Self {
@@ -147,8 +185,11 @@ impl PlanItem {
             &record.foreign_reason(),
             record.mode,
         )
+        .blocked(BlockKind::Foreign)
     }
 }
+
+const CANONICAL_OVERLAP: &str = "destination overlaps the canonical skill or skills directory";
 
 /// `target.path / skill`.
 pub fn destination(manifest: &Manifest, host: &str, skill: &str) -> Result<PathBuf> {
@@ -249,22 +290,39 @@ fn copy_status(
 /// Locate the host entry without following the final link. Different live
 /// connections may point to the same source and still have distinct entries.
 pub(crate) fn physical_destination(path: &Path) -> Result<PathBuf> {
-    for ancestor in path
-        .ancestors()
-        .skip(1)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
+    let absolute = std::path::absolute(path).map_err(|err| Error::io(path, err))?;
+    if let Some((parent, name)) = absolute.parent().zip(absolute.file_name()) {
+        return Ok(physical_path(parent)?.join(normalized_path(Path::new(name))));
+    }
+    physical_path(&absolute)
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(display_path(path).to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+// Resolve existing prefixes like import's containment checks, preserving
+// any missing suffix for comparisons against paths that are not present yet.
+fn physical_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(|err| Error::io(path, err))?;
+    let mut missing = Vec::new();
+    for ancestor in absolute.ancestors() {
         match fs::canonicalize(ancestor) {
             Ok(real) => {
-                let suffix = path
-                    .strip_prefix(ancestor)
-                    .expect("ancestor is a path prefix");
-                let entry = real.join(suffix);
-                #[cfg(windows)]
-                let entry = PathBuf::from(display_path(&entry).to_lowercase());
-                return Ok(entry);
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(normalized_path(&real), |resolved, name| resolved.join(name)));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = ancestor.file_name() {
+                    missing.push(normalized_path(Path::new(name)));
+                }
+            }
             Err(err) => return Err(Error::io(ancestor, err)),
         }
     }
@@ -272,6 +330,21 @@ pub(crate) fn physical_destination(path: &Path) -> Result<PathBuf> {
         "no existing parent for {}",
         path.display()
     )))
+}
+
+fn overlaps_canonical(dest: &Path, source: &Path, skills_dir: &Path) -> Result<bool> {
+    // Writes and prunes act on the directory entry itself. Resolve its parent
+    // links, keeping the final entry separate from any target it points to.
+    let dest = if matches!(link::entry_kind(dest)?, EntryKind::Link(_)) {
+        physical_destination(dest)?
+    } else {
+        physical_path(dest)?
+    };
+    let source = physical_path(source)?;
+    let skills_dir = physical_path(skills_dir)?;
+    Ok([source, skills_dir]
+        .iter()
+        .any(|protected| dest.starts_with(protected) || protected.starts_with(&dest)))
 }
 
 #[derive(Default)]
@@ -318,8 +391,11 @@ pub(crate) fn group_destinations(
                 display_path(&first.destination)
             );
             for idx in group {
-                items[idx].action = Action::BlockDrift;
-                items[idx].reason.clone_from(&reason);
+                items[idx].set_shared_block(
+                    Action::BlockDrift,
+                    BlockKind::SharedModeConflict,
+                    &reason,
+                );
             }
             continue;
         }
@@ -347,7 +423,25 @@ pub(crate) fn group_destinations(
                 Action::Create | Action::Update | Action::Convert
             )
         {
-            result.groups.insert(group[0], group[1..].to_vec());
+            // On a second planning pass, a reconciled alias has the same
+            // Update action as the managed peer. Keep the peer whose record
+            // supplies the installed digest for the swap.
+            let primary = if first.action == Action::Update {
+                group
+                    .iter()
+                    .copied()
+                    .find(|&idx| {
+                        let item = &items[idx];
+                        state.get(&item.skill, &item.host).is_some()
+                    })
+                    .unwrap_or(group[0])
+            } else {
+                group[0]
+            };
+            result.groups.insert(
+                primary,
+                group.into_iter().filter(|&idx| idx != primary).collect(),
+            );
             continue;
         }
         // A managed peer proves ownership and the clean installed digest for
@@ -356,10 +450,7 @@ pub(crate) fn group_destinations(
             .iter()
             .copied()
             .find(|&idx| matches!(items[idx].action, Action::Update | Action::Noop));
-        let unrecorded = |item: &PlanItem| {
-            item.action == Action::BlockConflict
-                && item.reason == "destination exists and is not managed by my-skills"
-        };
+        let unrecorded = |item: &PlanItem| item.block_kind == Some(BlockKind::Unmanaged);
         if same_items
             && first.mode == InstallMode::Copy
             && let Some(primary) = managed_copy
@@ -372,6 +463,7 @@ pub(crate) fn group_destinations(
                 for &idx in &group {
                     items[idx].action = Action::Update;
                     items[idx].reason = "reconcile shared copy destination".into();
+                    items[idx].block_kind = None;
                 }
                 result.groups.insert(
                     primary,
@@ -387,9 +479,11 @@ pub(crate) fn group_destinations(
         if !same_items || group.iter().any(|&idx| items[idx].action.writes()) {
             result.incompatible = true;
             for idx in group {
-                items[idx].action = Action::Conflict;
-                items[idx].reason =
-                    "shared destination has incompatible planned connections".into();
+                items[idx].set_shared_block(
+                    Action::Conflict,
+                    BlockKind::SharedIncompatible,
+                    "shared destination has incompatible planned connections",
+                );
             }
         }
     }
@@ -411,10 +505,9 @@ fn guard_unselected_peers(
     let peers: Vec<(&InstallRecord, PathBuf)> = state
         .records()
         .filter(|record| {
-            record.belongs_to(&skills_dir)
-                && !items
-                    .iter()
-                    .any(|item| item.skill == record.skill && item.host == record.host)
+            !items
+                .iter()
+                .any(|item| item.skill == record.skill && item.host == record.host)
         })
         .filter_map(|record| {
             let physical = physical_destination(Path::new(&record.destination)).ok()?;
@@ -425,10 +518,13 @@ fn guard_unselected_peers(
         return Ok(());
     }
     for item in items.iter_mut() {
-        if !matches!(
+        let overwrites = matches!(
             item.action,
             Action::Remove | Action::Update | Action::Convert
-        ) {
+        ) || (item.action == Action::Create
+            && item.forced
+            && link::entry_kind(&item.destination)? != EntryKind::Missing);
+        if !overwrites {
             continue;
         }
         // Nothing to invalidate when the entry is already gone.
@@ -440,7 +536,9 @@ fn guard_unselected_peers(
         let Ok(physical) = physical_destination(&item.destination) else {
             continue;
         };
-        let Some((peer, _)) = peers.iter().find(|(_, other)| *other == physical) else {
+        let Some((peer, _)) = peers.iter().find(|(record, other)| {
+            *other == physical && (item.forced || record.belongs_to(&skills_dir))
+        }) else {
             continue;
         };
         let remedy = if manifest.targets.get(&peer.host).is_some_and(|t| t.enabled) {
@@ -448,14 +546,86 @@ fn guard_unselected_peers(
         } else {
             "enable that host and include both hosts"
         };
-        item.reason = format!(
+        let reason = format!(
             "destination is shared with {} -> {}, which this command does not include; {remedy}",
             peer.skill, peer.host
         );
-        item.action = Action::SharedDestination;
+        item.set_shared_block(
+            Action::SharedDestination,
+            BlockKind::SharedDestination,
+            &reason,
+        );
         result.incompatible = true;
     }
     Ok(())
+}
+
+pub(crate) fn apply_force(
+    manifest: &Manifest,
+    state: &State,
+    items: &mut [PlanItem],
+    requested_mode: Option<InstallMode>,
+) -> Result<SharedDestinations> {
+    let skills_dir = manifest.skills_dir();
+    for item in items.iter_mut() {
+        let Some(
+            kind @ (BlockKind::Unmanaged
+            | BlockKind::DriftedCopy
+            | BlockKind::DriftedLink
+            | BlockKind::ConflictCopy
+            | BlockKind::DriftedPrune),
+        ) = item.block_kind
+        else {
+            continue;
+        };
+        if overlaps_canonical(&item.destination, &item.source, &skills_dir)? {
+            item.action = Action::BlockConflict;
+            item.reason = CANONICAL_OVERLAP.into();
+            item.block_kind = Some(BlockKind::CanonicalOverlap);
+            continue;
+        }
+        if kind != BlockKind::DriftedPrune && !item.source.is_dir() {
+            item.reason = "canonical skill directory is missing".into();
+            item.block_kind = Some(BlockKind::MissingCanonical);
+            continue;
+        }
+        let record = state.get(&item.skill, &item.host);
+        if let Some(record) = record.filter(|_| kind != BlockKind::DriftedPrune)
+            && physical_destination(Path::new(&record.destination))?
+                != physical_destination(&item.destination)?
+        {
+            item.action = Action::BlockDrift;
+            item.reason = "recorded destination differs from the manifest target".into();
+            item.block_kind = Some(BlockKind::MismatchedDestination);
+            continue;
+        }
+        item.action = match kind {
+            BlockKind::Unmanaged | BlockKind::DriftedLink => Action::Create,
+            BlockKind::DriftedCopy | BlockKind::ConflictCopy => {
+                let record = record.expect("a drifted or conflicted copy has an install record");
+                let desired =
+                    requested_mode.unwrap_or_else(|| manifest.effective_install_mode(&item.host));
+                if should_convert(record, manifest, &item.host, requested_mode, desired) {
+                    item.mode = desired;
+                    Action::Convert
+                } else {
+                    item.source_hash = Some(copy_source_hash(&item.source)?);
+                    Action::Update
+                }
+            }
+            BlockKind::DriftedPrune => Action::Remove,
+            _ => unreachable!("only eligible blocks can be forced"),
+        };
+        item.reason = if item.action == Action::Remove {
+            "prune a locally changed connection"
+        } else {
+            "replace the host entry with the canonical skill"
+        }
+        .into();
+        item.forced = true;
+        item.block_kind = None;
+    }
+    group_destinations(manifest, state, items)
 }
 
 fn plan_wanted(
@@ -486,15 +656,27 @@ fn plan_wanted(
     }
 
     let kind = link::entry_kind(&dest)?;
+    if overlaps_canonical(&dest, &source, &manifest.skills_dir())? {
+        return Ok(item(Action::BlockConflict, CANONICAL_OVERLAP, desired)
+            .blocked(BlockKind::CanonicalOverlap));
+    }
     let Some(record) = record else {
         return Ok(if kind == EntryKind::Missing {
             item(Action::Create, "destination missing", desired)
+        } else if !source.is_dir() {
+            item(
+                Action::BlockConflict,
+                "canonical skill directory is missing",
+                desired,
+            )
+            .blocked(BlockKind::MissingCanonical)
         } else {
             item(
                 Action::BlockConflict,
                 "destination exists and is not managed by my-skills",
                 desired,
             )
+            .blocked(BlockKind::Unmanaged)
         });
     };
 
@@ -511,38 +693,54 @@ fn plan_wanted(
                 Action::BlockDrift,
                 "recorded destination differs from the manifest target",
                 desired,
-            ));
+            )
+            .blocked(BlockKind::MismatchedDestination));
         }
         if !source.is_dir() {
             return Ok(item(
                 Action::BlockDrift,
                 "canonical skill directory is missing",
                 desired,
-            ));
+            )
+            .blocked(BlockKind::MissingCanonical));
         }
-        let status = connection_status(&dest, &source, Some(record))?;
-        let (action, reason) = match (desired, status) {
-            (InstallMode::Copy, Status::Fresh) => (Action::Convert, "mode changed: link -> copy"),
-            (InstallMode::Link, Status::Fresh | Status::Stale) => {
-                (Action::Convert, "mode changed: copy -> link")
+        let status = match record.mode {
+            InstallMode::Link => link_status(&dest, &source, kind),
+            InstallMode::Copy => copy_status(&dest, &source, kind, record)?,
+        };
+        let planned = match (desired, status) {
+            (InstallMode::Copy, Status::Fresh) => {
+                item(Action::Convert, "mode changed: link -> copy", desired)
             }
-            (InstallMode::Link, Status::Conflict) => (
+            (InstallMode::Link, Status::Fresh | Status::Stale) => {
+                item(Action::Convert, "mode changed: copy -> link", desired)
+            }
+            (InstallMode::Link, Status::Conflict) => item(
                 Action::Conflict,
                 "canonical and installed copy both changed; resolve first",
-            ),
-            (InstallMode::Link, Status::Drifted) => (
+                desired,
+            )
+            .blocked(BlockKind::ConflictCopy),
+            (InstallMode::Link, Status::Drifted) => item(
                 Action::BlockDrift,
                 "installed copy was modified locally; not converted",
-            ),
-            (_, other) => {
-                return Ok(item(
-                    Action::BlockDrift,
-                    &format!("cannot convert a {} connection", other.label()),
-                    desired,
-                ));
-            }
+                desired,
+            )
+            .blocked(BlockKind::DriftedCopy),
+            (InstallMode::Copy, Status::Drifted) => item(
+                Action::BlockDrift,
+                "cannot convert a DRIFTED connection",
+                desired,
+            )
+            .blocked(BlockKind::DriftedLink),
+            (_, other) => item(
+                Action::BlockDrift,
+                &format!("cannot convert a {} connection", other.label()),
+                desired,
+            )
+            .blocked(BlockKind::MissingCanonical),
         };
-        return Ok(item(action, reason, desired));
+        return Ok(planned);
     }
 
     if kind == EntryKind::Missing {
@@ -561,12 +759,18 @@ fn plan_wanted(
                 Action::BlockDrift,
                 "canonical skill directory is missing (broken link)",
                 InstallMode::Link,
-            ),
+            )
+            .blocked(BlockKind::MissingCanonical),
             _ => item(
                 Action::BlockDrift,
                 "managed link was replaced locally",
                 InstallMode::Link,
-            ),
+            )
+            .blocked(if source.is_dir() {
+                BlockKind::DriftedLink
+            } else {
+                BlockKind::MissingCanonical
+            }),
         }),
         InstallMode::Copy => {
             let status = copy_status(&dest, &source, kind, record)?;
@@ -580,17 +784,28 @@ fn plan_wanted(
                     Action::Conflict,
                     "canonical and installed copy both changed (no auto-merge)",
                     InstallMode::Copy,
-                ),
+                )
+                .blocked(if hash.is_some() {
+                    BlockKind::ConflictCopy
+                } else {
+                    BlockKind::MissingCanonical
+                }),
                 Status::Drifted => item(
                     Action::BlockDrift,
                     "installed copy was modified locally",
                     InstallMode::Copy,
-                ),
+                )
+                .blocked(if hash.is_some() {
+                    BlockKind::DriftedCopy
+                } else {
+                    BlockKind::MissingCanonical
+                }),
                 Status::Stale if hash.is_none() => item(
                     Action::BlockDrift,
                     "canonical skill directory is missing",
                     InstallMode::Copy,
-                ),
+                )
+                .blocked(BlockKind::MissingCanonical),
                 Status::Stale => item(Action::Update, "canonical changed", InstallMode::Copy),
                 _ => item(Action::Noop, "up to date", InstallMode::Copy),
             };
@@ -645,20 +860,27 @@ fn plan_prune(
             record.mode,
         )
     };
+    if kind != EntryKind::Missing && overlaps_canonical(&dest, &source, &manifest.skills_dir())? {
+        return Ok(Some(
+            item(Action::BlockConflict, CANONICAL_OVERLAP).blocked(BlockKind::CanonicalOverlap),
+        ));
+    }
     let mut planned = match record.mode {
         InstallMode::Link => match kind {
             EntryKind::Missing => item(Action::Remove, "managed link (already gone)"),
             EntryKind::Link(_) if link::is_managed_link(&dest, &source) => {
                 item(Action::Remove, "managed link")
             }
-            _ => item(Action::BlockDrift, "managed link was replaced locally"),
+            _ => item(Action::BlockDrift, "managed link was replaced locally")
+                .blocked(BlockKind::DriftedPrune),
         },
         InstallMode::Copy => match kind {
             EntryKind::Missing => item(Action::Remove, "managed install (already gone)"),
             EntryKind::Dir if hash_directory(&dest)? == record.installed_hash => {
                 item(Action::Remove, "managed install")
             }
-            _ => item(Action::BlockDrift, "installed copy was modified locally"),
+            _ => item(Action::BlockDrift, "installed copy was modified locally")
+                .blocked(BlockKind::DriftedPrune),
         },
     };
     if planned.action == Action::Remove {

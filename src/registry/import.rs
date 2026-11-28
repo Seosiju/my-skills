@@ -19,7 +19,7 @@ use crate::drive::state::{InstallRecord, State, StateLock, default_state_path};
 use crate::registry::catalog::{display_path, field, metadata, table};
 use crate::registry::edit::{self, ManifestEdit};
 use crate::registry::manifest::{
-    CliOverrides, InstallMode, MANIFEST_FILE, Manifest, load_manifest,
+    CliOverrides, InstallMode, LOCAL_MANIFEST_FILE, MANIFEST_FILE, Manifest, load_manifest,
 };
 use crate::registry::root::RootResolution;
 use crate::{Error, Result, platform::paths};
@@ -238,7 +238,9 @@ pub(crate) struct ImportOutcome {
     pub name: String,
     pub canonical: PathBuf,
     pub enabled: bool,
+    pub(crate) effective_enabled: bool,
     pub adopted_host: Option<String>,
+    pub sync_hosts: Vec<String>,
     pub identical: bool,
     pub overwritten: bool,
     pub warnings: Vec<String>,
@@ -322,18 +324,19 @@ fn stage_import(
 pub(crate) fn import_path(
     resolution: &RootResolution,
     source: &Path,
-    enable: bool,
+    enable: Option<bool>,
     force: bool,
     dry_run: bool,
 ) -> Operation<ImportOutcome> {
     let manifest = load_manifest(&resolution.root, &CliOverrides::default())?;
     let staged = stage_import(&manifest, source, force, dry_run, false, false)?;
+    let main_manifest_path = manifest.root.join(MANIFEST_FILE);
     let current = manifest
         .skills
         .get(&staged.name)
         .is_some_and(|skill| skill.enabled);
     let (edit, enabled) = edit::prepare_import(
-        &manifest.root.join(MANIFEST_FILE),
+        &main_manifest_path,
         &staged.name,
         enable,
         current,
@@ -356,11 +359,16 @@ pub(crate) fn import_path(
         resolution.remember();
         warning
     };
+    let effective_enabled =
+        resolve_effective_enabled(&resolution.root, &staged.name, enabled, dry_run);
+    let sync_hosts = effective_sync_hosts(&manifest, &staged.name, false);
     Ok(ImportOutcome {
         name: staged.name,
         canonical: staged.canonical,
         enabled,
+        effective_enabled,
         adopted_host: None,
+        sync_hosts,
         identical: staged.status == "identical",
         overwritten: staged.status == "different",
         warnings: staged.warnings,
@@ -372,7 +380,7 @@ pub(crate) fn import_from_host(
     resolution: &RootResolution,
     host: &str,
     skill: &str,
-    enabled: bool,
+    enable: Option<bool>,
     force: bool,
     dry_run: bool,
 ) -> Operation<ImportOutcome> {
@@ -431,11 +439,17 @@ pub(crate) fn import_from_host(
             message: format!("{}: {reason}", staged.name),
         });
     }
+    let enabled = enable.unwrap_or_else(|| {
+        manifest
+            .skills
+            .get(&staged.name)
+            .is_none_or(|existing| existing.enabled)
+    });
     let cleanup_warning = if let Some(edit_lock) = edit_lock {
         let edit = edit::prepare_registration_locked(
             &manifest_path,
             &staged.name,
-            enabled,
+            enable,
             &enabled_hosts(&manifest),
             edit_lock,
         )?;
@@ -467,11 +481,16 @@ pub(crate) fn import_from_host(
     } else {
         None
     };
+    let effective_enabled =
+        resolve_effective_enabled(registry_root, &staged.name, enabled, dry_run);
+    let sync_hosts = effective_sync_hosts(&manifest, &staged.name, true);
     Ok(ImportOutcome {
         name: staged.name,
         canonical: staged.canonical,
         enabled,
+        effective_enabled,
         adopted_host: Some(host.into()),
+        sync_hosts,
         identical: staged.status == "identical",
         overwritten: staged.status == "different",
         warnings: staged.warnings,
@@ -533,6 +552,48 @@ fn enabled_hosts(manifest: &Manifest) -> Vec<String> {
         .filter(|target| target.enabled)
         .map(|target| target.name.clone())
         .collect()
+}
+
+fn local_skill_enabled_override(root: &Path, name: &str) -> Option<bool> {
+    let local_path = root.join(LOCAL_MANIFEST_FILE);
+    let contents = fs::read_to_string(&local_path).ok()?;
+    let table: toml::Table = contents.parse().ok()?;
+    table
+        .get("skills")?
+        .as_table()?
+        .get(name)?
+        .as_table()?
+        .get("enabled")?
+        .as_bool()
+}
+
+fn resolve_effective_enabled(
+    root: &Path,
+    name: &str,
+    registered_enabled: bool,
+    dry_run: bool,
+) -> bool {
+    if !dry_run {
+        return match load_manifest(root, &CliOverrides::default()) {
+            Ok(reloaded) => reloaded.skills.get(name).is_some_and(|skill| skill.enabled),
+            Err(_) => true,
+        };
+    }
+    local_skill_enabled_override(root, name).unwrap_or(registered_enabled)
+}
+
+fn effective_sync_hosts(manifest: &Manifest, name: &str, overwrite_hosts: bool) -> Vec<String> {
+    let enabled = enabled_hosts(manifest);
+    if overwrite_hosts {
+        return enabled;
+    }
+    match manifest.skills.get(name) {
+        Some(skill) if !skill.hosts.is_empty() => enabled
+            .into_iter()
+            .filter(|host| skill.hosts.contains(host))
+            .collect(),
+        _ => enabled,
+    }
 }
 
 pub(crate) fn basename(path: &Path) -> &str {
