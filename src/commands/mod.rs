@@ -45,6 +45,7 @@ fn config_error_details(message: &str) -> (&'static str, Option<&'static str>) {
         | "import --from requires a skill name unless --plan is used"
         | "enable requires a skill name"
         | "disable requires a skill name"
+        | "doctor --dry-run requires --prune-stale"
         | crate::cli::ROOT_WITH_SET_ROOT => ("usage", None),
         m if m.starts_with("--root ") && m.ends_with(" does not contain my-skills.toml") => (
             "usage",

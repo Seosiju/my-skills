@@ -165,6 +165,10 @@ pub const AGY: HostConfig = HostConfig {
 
 pub const ALL: [&HostConfig; 3] = [&CLAUDE, &CODEX, &AGY];
 
+pub fn is_known_host(name: &str) -> bool {
+    ALL.iter().any(|host| host.name == name)
+}
+
 pub fn get_host(name: &str) -> Option<&'static HostConfig> {
     ALL.iter().copied().find(|h| h.name == name)
 }
