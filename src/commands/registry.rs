@@ -203,6 +203,8 @@ struct ImportJson {
     identical: bool,
     overwritten: bool,
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synced: Option<crate::commands::connect::ImmediateSyncSummary>,
     dry_run: bool,
 }
 
@@ -216,6 +218,14 @@ struct ImportBlockedJson {
 }
 
 pub fn import(args: &ImportArgs) -> ExitCode {
+    let enable = if args.enable {
+        Some(true)
+    } else if args.disable {
+        Some(false)
+    } else {
+        None
+    };
+
     if let Some(from_host) = args.from_host.as_deref() {
         if args.plan && args.target.is_some() {
             return super::config_error("--plan cannot be combined with a skill name");
@@ -246,9 +256,6 @@ pub fn import(args: &ImportArgs) -> ExitCode {
                 "import --from requires a skill name unless --plan is used",
             );
         };
-        if args.enable == args.disable {
-            return super::config_error("import --from requires either --enable or --disable");
-        }
         let resolution = match resolve_for_import(args.dry_run) {
             Ok(resolution) => resolution,
             Err(err) => return super::config_error(err),
@@ -257,7 +264,7 @@ pub fn import(args: &ImportArgs) -> ExitCode {
             &resolution,
             from_host,
             skill,
-            args.enable,
+            enable,
             args.force,
             args.dry_run,
         );
@@ -275,7 +282,7 @@ pub fn import(args: &ImportArgs) -> ExitCode {
         Err(err) => return super::config_error(err),
     };
     let source = seeds::expand_user(raw_source);
-    let outcome = import::import_path(&resolution, &source, args.enable, args.force, args.dry_run);
+    let outcome = import::import_path(&resolution, &source, enable, args.force, args.dry_run);
     render_import_result(args, &resolution, outcome)
 }
 
@@ -320,6 +327,19 @@ fn render_import_result(
             if let Some(warning) = &result.cleanup_warning {
                 eprintln!("warning: {warning}");
             }
+            // Both `import_path` and `import_from_host` have already released
+            // `EditLock` and any `StateLock` before returning `Ok(result)`.
+            let synced = if !args.dry_run && !args.no_sync && result.effective_enabled {
+                Some(crate::commands::connect::sync_registered_skill(
+                    resolution,
+                    &result.name,
+                ))
+            } else {
+                None
+            };
+            let exit_code = synced
+                .as_ref()
+                .map_or(ExitCode::SUCCESS, |summary| summary.exit_code());
             if args.json {
                 let payload = ImportJson {
                     skill: result.name,
@@ -329,10 +349,11 @@ fn render_import_result(
                     identical: result.identical,
                     overwritten: result.overwritten,
                     warnings: result.warnings,
+                    synced,
                     dry_run: args.dry_run,
                 };
                 println!("{}", json_with_registry(payload, resolution));
-                return ExitCode::SUCCESS;
+                return exit_code;
             }
             let name = result.name;
             let canonical = display_path(&result.canonical);
@@ -357,6 +378,15 @@ fn render_import_result(
                 if let Some(host) = &result.adopted_host {
                     println!("  would adopt from: {host}");
                 }
+                if !result.effective_enabled {
+                    println!("  would sync: skipped (disabled)");
+                } else if args.no_sync {
+                    println!("  would sync: skipped (--no-sync)");
+                } else if result.sync_hosts.is_empty() {
+                    println!("  would sync: skipped (no enabled target hosts)");
+                } else {
+                    println!("  would sync to: {}", result.sync_hosts.join(", "));
+                }
                 super::print_would_cache_root(resolution);
                 return ExitCode::SUCCESS;
             }
@@ -369,7 +399,10 @@ fn render_import_result(
                     enabled_label(result.enabled)
                 );
                 println!("adopted: {name} -> {host}");
-                print_hint(&name, result.enabled);
+                if let Some(synced) = &synced {
+                    synced.print_text(&name);
+                }
+                print_hint(&name, result.effective_enabled, synced.as_ref());
             } else {
                 if result.identical {
                     println!("up to date: {name} already matches the canonical skill");
@@ -382,11 +415,14 @@ fn render_import_result(
                     println!("imported: {name} -> {canonical}");
                 }
                 println!("registered: {name} ({})", enabled_label(result.enabled));
-                if !result.identical {
-                    print_hint(&name, args.enable);
+                if let Some(synced) = &synced {
+                    synced.print_text(&name);
+                }
+                if !result.identical || synced.as_ref().is_some_and(|s| !s.ok || s.blocked) {
+                    print_hint(&name, result.effective_enabled, synced.as_ref());
                 }
             }
-            ExitCode::SUCCESS
+            exit_code
         }
         Err(Failure::Config(err)) => super::config_error(err),
         Err(Failure::Link { skill, path }) => {
@@ -477,11 +513,24 @@ fn enabled_label(enabled: bool) -> &'static str {
     if enabled { "enabled" } else { "disabled" }
 }
 
-fn print_hint(name: &str, enabled: bool) {
-    if enabled {
-        println!("Next: `my-skills sync {name} --host <host>`.");
-    } else {
-        println!("Next: `my-skills enable {name}`, then `my-skills sync {name} --host <host>`.");
+fn print_hint(
+    name: &str,
+    enabled: bool,
+    synced: Option<&crate::commands::connect::ImmediateSyncSummary>,
+) {
+    match synced {
+        Some(summary) if summary.ok && !summary.blocked => {
+            println!("Next: git commit & push when ready to share with other machines.");
+        }
+        Some(_) => {
+            println!("Next: resolve the blocked host(s), then run `my-skills sync {name}`.");
+        }
+        None if enabled => {
+            println!("Next: `my-skills sync {name}`.");
+        }
+        None => {
+            println!("Next: `my-skills enable {name}`, then `my-skills sync {name}`.");
+        }
     }
 }
 
@@ -505,19 +554,23 @@ struct NewOutput {
     next: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synced: Option<crate::commands::connect::ImmediateSyncSummary>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
 }
 
-/// `new <name>`: create `skills/<name>/SKILL.md` and register it disabled.
+/// `new <name>`: create `skills/<name>/SKILL.md`, register it enabled (unless
+/// `--disable`), and immediately sync it to enabled hosts (unless `--disable`
+/// or `--no-sync`).
 pub fn new_skill(args: &NewArgs) -> ExitCode {
     match create_new_skill(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => super::config_error(err),
     }
 }
 
-fn create_new_skill(args: &NewArgs) -> Result<()> {
+fn create_new_skill(args: &NewArgs) -> Result<ExitCode> {
     let name = args.name.as_str();
     if let Some(error) = validate_name(name).first() {
         return Err(Error::Manifest(format!(
@@ -546,15 +599,15 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
     }
     let manifest_path = resolution.root.join(MANIFEST_FILE);
     // One edit lock covers the checks, the canonical write, the registration,
-    // and any rollback. `new` never touches state.
-    let _lock = if args.dry_run {
+    // and any rollback. It MUST be dropped before immediate sync takes StateLock.
+    let edit_lock = if args.dry_run {
         edit::EditLock::check_available(&manifest_path)?;
         None
     } else {
         Some(edit::EditLock::acquire(&manifest_path)?)
     };
     if !args.dry_run {
-        // `new` takes no state lock, so recheck the cache it observed.
+        // Registration takes no state lock, so recheck the cache it observed.
         resolution.recheck_write()?;
     }
     let manifest = manifest::load_manifest(&resolution.root, &CliOverrides::default())?;
@@ -604,23 +657,25 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
         .filter_map(|host| crate::check::validate::description_warning(host, description, None))
         .collect();
 
+    let enabled = !args.disable;
     let canonical_dir_text = display_path(&canonical_dir);
     let canonical_path_text = display_path(&canonical_path);
-    let output = NewOutput {
-        skill: name.to_owned(),
-        enabled: false,
-        group: args.group.clone(),
-        hosts: hosts.clone(),
-        created: vec![canonical_dir_text.clone(), canonical_path_text.clone()],
-        next: vec![
+    let next = if !enabled {
+        vec![
             format!("Edit {canonical_path_text}"),
             format!("my-skills enable {name}"),
-            format!("my-skills sync {name} --dry-run --json, then commit"),
-        ],
-        canonical_dir: canonical_dir_text,
-        canonical_path: canonical_path_text,
-        dry_run: args.dry_run,
-        warnings,
+            format!("my-skills sync {name}"),
+        ]
+    } else if args.no_sync {
+        vec![
+            format!("Edit {canonical_path_text}"),
+            format!("my-skills sync {name}"),
+        ]
+    } else {
+        vec![
+            format!("Edit {canonical_path_text}"),
+            "git commit & push when ready to share with other machines".into(),
+        ]
     };
 
     if !args.dry_run {
@@ -629,18 +684,53 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
             &canonical_path,
             &new_skill_text(name, description),
             || {
-                edit::prepare_new_skill(&manifest_path, name, args.group.as_deref(), &hosts, false)?
-                    .commit()
+                edit::prepare_new_skill(
+                    &manifest_path,
+                    name,
+                    args.group.as_deref(),
+                    &hosts,
+                    enabled,
+                )?
+                .commit()
             },
         )?;
         // Conditional on the cache observed at resolution (the other writers'
         // rule): a newer `set-root` is never overwritten.
         resolution.remember();
     }
+    // CRITICAL lock ordering: release EditLock before sync_registered_skill
+    // acquires StateLock.
+    drop(edit_lock);
+
+    let synced = if !args.dry_run && enabled && !args.no_sync {
+        Some(crate::commands::connect::sync_registered_skill(
+            &resolution,
+            name,
+        ))
+    } else {
+        None
+    };
+    let exit_code = synced
+        .as_ref()
+        .map_or(ExitCode::SUCCESS, |summary| summary.exit_code());
+
+    let output = NewOutput {
+        skill: name.to_owned(),
+        enabled,
+        group: args.group.clone(),
+        hosts: hosts.clone(),
+        created: vec![canonical_dir_text.clone(), canonical_path_text.clone()],
+        next,
+        canonical_dir: canonical_dir_text,
+        canonical_path: canonical_path_text,
+        synced,
+        dry_run: args.dry_run,
+        warnings,
+    };
 
     if args.json {
         println!("{}", json_with_registry(&output, &resolution));
-        return Ok(());
+        return Ok(exit_code);
     }
     let verb = if args.dry_run {
         println!("Dry run — nothing written");
@@ -652,12 +742,13 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
         println!("{verb}: {path}");
     }
     println!(
-        "{} {name} in {MANIFEST_FILE} (disabled{}{})",
+        "{} {name} in {MANIFEST_FILE} ({}{}{})",
         if args.dry_run {
             "would register"
         } else {
             "registered"
         },
+        enabled_label(enabled),
         args.group
             .as_deref()
             .map(|group| format!(", group {group}"))
@@ -668,6 +759,29 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
             format!(", hosts {}", hosts.join(", "))
         }
     );
+    if args.dry_run {
+        if !enabled {
+            println!("would sync: skipped (disabled)");
+        } else if args.no_sync {
+            println!("would sync: skipped (--no-sync)");
+        } else {
+            let sync_hosts: Vec<&str> = manifest
+                .targets
+                .values()
+                .filter(|target| {
+                    target.enabled && (hosts.is_empty() || hosts.contains(&target.name))
+                })
+                .map(|target| target.name.as_str())
+                .collect();
+            if sync_hosts.is_empty() {
+                println!("would sync: skipped (no enabled target hosts)");
+            } else {
+                println!("would sync to: {}", sync_hosts.join(", "));
+            }
+        }
+    } else if let Some(synced) = &output.synced {
+        synced.print_text(name);
+    }
     for warning in &output.warnings {
         println!("  warn: {warning}");
     }
@@ -678,7 +792,7 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
     if args.dry_run {
         super::print_would_cache_root(&resolution);
     }
-    Ok(())
+    Ok(exit_code)
 }
 
 fn new_skill_text(name: &str, description: &str) -> String {
