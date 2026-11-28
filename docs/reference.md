@@ -8,12 +8,12 @@ Detailed reference for commands, registry lookup, install modes, safety checks, 
 | --- | --- |
 | `my-skills skills [SKILL...]` | List registered skills and per-host connection status (`--json`, `--brief`, `--host <HOST>`, `--enabled`, `--disabled`, `--group <GROUP>`). |
 | `my-skills diff <SKILL>` | Compare a registered skill with host entries without writing (`--host <HOST>`, `--patch`, `--json`). |
-| `my-skills sync [SKILL...]` | Reconcile host connections with `my-skills.toml` — connect, update, convert mode, and prune (`--group <GROUP>`, `--host <HOST>`, `--all`, `--mode link\|copy`, `--check`, `--no-prune`, `--dry-run`, `--json`, `--quiet`, `--yes`). |
+| `my-skills sync [SKILL...]` | Reconcile host connections with `my-skills.toml` — connect, update, convert mode, and prune (`--group <GROUP>`, `--host <HOST>`, `--all`, `--mode link\|copy`, `--force`, `--check`, `--no-prune`, `--dry-run`, `--json`, `--quiet`). |
 | `my-skills enable [SKILL...]` / `disable [SKILL...]` | Turn selected skills on or off in `my-skills.toml` (`--group <GROUP>`, `--dry-run`). |
 | `my-skills validate [SKILL...]` | Apply the pre-commit validation gate (`--group <GROUP>`, `--host <HOST>`, `--json`). |
-| `my-skills new <NAME>` | Create a disabled draft skill under `skills/<NAME>/SKILL.md` and register it (`--group <GROUP>`, `--host <HOST>`, `--description <TEXT>`, `--dry-run`, `--json`). |
-| `my-skills import <SOURCE>` | Copy an external skill folder into `skills/` and register it as disabled (`--enable`, `--disable`, `--force`, `--dry-run`, `--json`). |
-| `my-skills import --from <HOST> [SKILL]` | Promote a skill from a host folder into your registry (`--plan`, `--enable`, `--disable`, `--force`, `--dry-run`, `--json`). |
+| `my-skills new <NAME>` | Create `skills/<NAME>/SKILL.md`, register it as `enabled = true`, and connect it on this machine (`--group <GROUP>`, `--host <HOST>`, `--description <TEXT>`, `--disable`, `--no-sync`, `--dry-run`, `--json`). |
+| `my-skills import <SOURCE>` | Copy an external skill folder into `skills/`, register new skills as `enabled = true`, and connect on this machine (`--enable`, `--disable`, `--no-sync`, `--force`, `--dry-run`, `--json`). |
+| `my-skills import --from <HOST> [SKILL]` | Promote a skill from a host folder into your registry and connect enabled hosts (`--plan`, `--enable`, `--disable`, `--no-sync`, `--force`, `--dry-run`, `--json`). |
 | `my-skills init-registry [PATH]` | Create a private registry with seed skills, `git init`, a first commit, and the managed Git hooks (`--with-defaults`, `--no-defaults`, `--no-git`, `--no-hooks`, `--dry-run`). |
 | `my-skills bootstrap` | Prepare this machine from a cloned registry: connect enabled skills and install missing Git hooks (`--host <HOST>`, `--all`, `--mode link\|copy`, `--skip-skill-install`, `--no-hooks`, `--dry-run`). |
 | `my-skills set-root [PATH]` | Set the active registry root used when running outside a registry (`--dry-run`). |
@@ -208,30 +208,35 @@ hashes. Identical edits to a managed copy and its canonical skill can yield
 
 ## Importing skills (`import`)
 
-`my-skills import <SOURCE> [--enable|--disable] [--force] [--dry-run] [--json]` copies an external skill folder (containing no symlinks) into `skills/<name>/` and registers it in `my-skills.toml` (disabled by default unless `--enable` is passed).
+`my-skills import <SOURCE> [--enable|--disable] [--no-sync] [--force] [--dry-run] [--json]` copies an external skill folder (containing no symlinks) into `skills/<name>/` and registers it in `my-skills.toml`. A new registration defaults to `enabled = true`; an already-registered skill keeps its existing `enabled` state unless `--enable` or `--disable` is passed. After releasing `my-skills.toml.edit-lock`, `import` immediately connects the skill to enabled hosts on this machine when its reloaded manifest state (honoring `my-skills.local.toml`) is enabled and `--no-sync` is not passed.
 
 To adopt a skill that already lives inside a host folder:
 
 ```bash
 my-skills import --from <HOST> --plan --json
-my-skills import --from <HOST> <SKILL> --enable --dry-run --json
-my-skills import --from <HOST> <SKILL> --enable --json
+my-skills import --from <HOST> <SKILL> --dry-run --json
+my-skills import --from <HOST> <SKILL> --json
 ```
 
-`--plan` (or `--dry-run` with no skill name) lists host-local candidates and recommends `import`, `skip` (already managed or foreign), or `conflict`. Importing a named skill with `--from <HOST>` requires `--enable` or `--disable`, stages and validates the copy, acquires `my-skills.toml.edit-lock` then `state.json.lock`, publishes into `skills/<SKILL>/`, and records the adopted host copy in `state.json`. `--dry-run` stages snapshots in the OS temporary directory without creating files inside the registry. Use `--force` only when intentionally overwriting a different canonical skill with the same name. Blocked imports exit `1` (`{blocked: true, skill, reason, errors, symlink}` in JSON); usage and configuration errors exit `2`.
+`--plan` (or `--dry-run` with no skill name) lists host-local candidates and recommends `import`, `skip` (already managed or foreign), or `conflict`. For a named skill, `--from <HOST>` uses the same 3-state registration rule (`--enable` and `--disable` are optional), stages and validates the copy, acquires `my-skills.toml.edit-lock` then `state.json.lock`, publishes into `skills/<SKILL>/`, records the adopted host copy in `state.json`, and then immediately syncs across enabled hosts unless disabled or `--no-sync` is passed. `--dry-run` stages snapshots in the OS temporary directory without creating files inside the registry. Use `--force` only when intentionally overwriting a different canonical skill with the same name. When immediate sync runs, JSON includes `synced: {ok, blocked, error?, hosts}`; if immediate sync is blocked or fails, the committed registration is kept and the command exits `1` (retry with `my-skills sync <SKILL>`). Blocked imports exit `1` (`{blocked: true, skill, reason, errors, symlink}` in JSON); usage and configuration errors exit `2`.
 
 ## Creating skills (`new`)
 
-`my-skills new <NAME> [--group G] [--host H]... [--description TEXT] [--dry-run] [--json]`
+`my-skills new <NAME> [--group G] [--host H]... [--description TEXT] [--disable] [--no-sync] [--dry-run] [--json]`
 creates `skills/<NAME>/SKILL.md` and registers `[skills.<NAME>]` with
-`enabled = false` in `my-skills.toml` (`group` and `hosts` are omitted unless
-passed). It holds `my-skills.toml.edit-lock` for the whole operation without
-taking the state lock (`--dry-run` checks lock availability and writes nothing).
+`enabled = true` by default in `my-skills.toml` (`--disable` writes
+`enabled = false`; `group` and `hosts` are omitted unless passed). It holds
+`my-skills.toml.edit-lock` while creating and registering the skill (`--dry-run`
+checks lock availability and writes nothing), then releases `edit-lock` and
+immediately connects `<NAME>` to enabled hosts on this machine unless
+`--disable`, `--no-sync`, or `my-skills.local.toml` disables it. Copy-mode hosts
+(such as Windows `agy`) receive the new skill's placeholder `SKILL.md` right
+away and refresh on the next `sync` or commit.
 
 `new` saves long descriptions in full and warns when a selected service
 would shorten them. The selection is the explicit `--host` list, or the
 enabled targets when no host is specified. JSON includes any warnings in
-`warnings`.
+`warnings`, and includes `synced` when immediate sync runs.
 
 All checks run before writing. They cover skill and group name rules
 (`invalid_name`), a non-blank `--description` (`usage`), active-registry write policy
@@ -243,7 +248,9 @@ host-directory containment (both `my-skills.toml` and `skills/<NAME>` must be
 outside every target directory, checked in `--dry-run` too). If registration
 fails, `new` removes `SKILL.md` only if `new` created it, removes the skill
 directory only when no foreign files exist there, and reports any rollback
-failure alongside the error.
+failure alongside the error. If post-registration immediate sync is blocked or
+fails, `new` keeps the committed registration, reports the details in `synced`,
+and exits `1`.
 
 ```json
 {
@@ -253,22 +260,29 @@ failure alongside the error.
     "/path/to/registry/skills/sample-skill",
     "/path/to/registry/skills/sample-skill/SKILL.md"
   ],
-  "enabled": false,
+  "enabled": true,
   "group": "tools",
   "hosts": ["claude"],
   "next": [
     "Edit /path/to/registry/skills/sample-skill/SKILL.md",
-    "my-skills enable sample-skill",
-    "my-skills sync sample-skill --dry-run --json, then commit"
+    "Commit and push to back up and sync other machines"
   ],
   "registry": {"path": "/path/to/registry", "source": "flag"},
-  "skill": "sample-skill"
+  "skill": "sample-skill",
+  "synced": {
+    "ok": true,
+    "blocked": false,
+    "hosts": [
+      {"host": "claude", "action": "CREATE", "result": "created", "mode": "link"}
+    ]
+  }
 }
 ```
 
-With `--dry-run`, JSON also includes `"dry_run": true`. Exit `0` on success;
-exit `2` on validation/name (`invalid_name`), collision (`already_exists`),
-`unknown_host`, `inactive_registry`, `usage`, or `config` error.
+With `--dry-run`, JSON also includes `"dry_run": true` and omits `synced`. Exit
+`0` on success; exit `1` if immediate sync is blocked or fails; exit `2` on
+validation/name (`invalid_name`), collision (`already_exists`), `unknown_host`,
+`inactive_registry`, `usage`, or `config` error.
 
 ## Git hooks
 
@@ -392,13 +406,14 @@ my-skills sync --host codex --mode link
 
 `my-skills` avoids silent overwrites and half-finished installs:
 
-- **Dry runs.** Pass `--dry-run` to preview changes without writing anything. `sync --dry-run` runs validation just like the real command (including validating planned copies and `link` → `copy` conversions from the same filtered check snapshot as apply), exits `1` only on validation failure, and exits `0` otherwise — even when drift, foreign ownership, missing `--yes`, or an inactive cwd registry would refuse the real run. In text mode, the first stdout line starts with `BLOCKED:` whenever items or an inactive cwd registry would refuse the real run, and multi-host previews without `--yes` end with `Re-run with --yes to apply: ...`. Use `sync --check` when you want a non-zero exit code for any out-of-date state (including pending `CONVERT` or `BLOCKED` entries).
-- **Dry-run JSON (`sync --dry-run --json`).** Emits `actions`, `registry` (`{path, source}`), `dry_run` (`true`), `blocked`, `applicable` (whether the same command without `--dry-run` would exit `0`, including `--yes` and active-registry checks), `block_reasons` (`[{skill, host, kind, message}]` with kinds `validation`, `needs_yes`, `inactive_registry`, `shared_destination`, or a lowercased block action such as `block_drift` or `block_foreign`), and `validation` (`[{skill, host, ok, errors, warnings}]`; host rows that merely repeat skill-level errors/warnings are omitted). With `--json`, validation warnings stay in JSON and do not print to stderr.
-- **Applied JSON (`sync --json`, without `--dry-run`).** `sync --json` applies by default and writes one JSON document to stdout after the last state save or rollback (preview is always `--dry-run --json`; to apply, drop only `--dry-run`). The applied document keeps the preview keys with `dry_run: false` and adds `applied` (boolean, `true` when every write succeeded and no action was `blocked` or `failed`, including no-op syncs and post-commit cleanup warnings), `summary` (`{created, updated, removed, unchanged, blocked, failed}`, excluding `skipped`), `cleanup_warnings` (`[{skill, host, path, message}]`), and per-action `result` (`created`, `updated`, `removed`, `unchanged`, `blocked`, `failed`, or `skipped`), `requested_mode`, `mode` (actual mode after any fallback, or `null` when skipped/blocked/failed before completion), `fallback_reason`, and `error`. Early configuration errors (`unknown_skill`, `state_busy`, `sync --json --check`) still emit `{"error": ...}` and exit `2`; post-plan refusals (validation, missing `--yes`, `inactive_registry`, or incompatible shared destinations) return the applied document with `applied: false` (missing `--yes` sets `blocked: false`, `applicable: false`, `kind: "needs_yes"`, and exits `2`; late host copy-edit conflicts add `kind: "conflict"` to `block_reasons` and exit `1`).
-- **Confirmation for multi-host writes.** Writing to more than one host asks for confirmation: review a dry run, then pass `--yes`. Connecting only the built-in starter skills to default host paths is exempt.
-- **Existing folders are never overwritten.** If a host folder already contains an unmanaged directory at the destination path, `my-skills` stops instead of replacing it.
+- **Dry runs.** Pass `--dry-run` to preview changes without writing anything. `sync --dry-run` runs validation just like the real command (including validating planned copies and `link` → `copy` conversions from the same filtered check snapshot as apply), exits `1` only on validation failure, and exits `0` otherwise — even when drift, foreign ownership, or an inactive cwd registry would refuse the real run. In text mode, the first stdout line starts with `BLOCKED:` whenever items or an inactive cwd registry would refuse the real run, and each blocked item prints `hint:` lines suggesting how to inspect or resolve it. Forced rows in dry-run text are marked `[FORCE]`. Use `sync --check` when you want a non-zero exit code for any out-of-date state (including pending `CONVERT` or `BLOCKED` entries).
+- **Dry-run JSON (`sync --dry-run --json`).** Emits `actions` (with `"forced": true` on forced rows only), `registry` (`{path, source}`), `dry_run` (`true`), `blocked`, `applicable` (`!blocked`, whether the same command without `--dry-run` would exit `0`), `block_reasons` (`[{skill, host, kind, message, next_actions}]` where `kind` is `validation`, `inactive_registry`, `shared_destination`, or a lowercased block action such as `block_drift` or `block_foreign`, and `next_actions` is `[{intent, command, summary}]`), and `validation` (`[{skill, host, ok, errors, warnings}]`; host rows that merely repeat skill-level errors/warnings are omitted). With `--json`, validation warnings stay in JSON and do not print to stderr.
+- **Applied JSON (`sync --json`, without `--dry-run`).** `sync --json` applies by default and writes one JSON document to stdout after the last state save or rollback (preview is always `--dry-run --json`; to apply, drop only `--dry-run`). The applied document keeps the preview keys with `dry_run: false` and adds `applied` (boolean, `true` when every write succeeded and no action was `blocked` or `failed`, including no-op syncs and post-commit cleanup warnings), `summary` (`{created, updated, removed, unchanged, blocked, failed}`, excluding `skipped`), `cleanup_warnings` (`[{skill, host, path, message}]`), and per-action `result` (`created`, `updated`, `removed`, `unchanged`, `blocked`, `failed`, or `skipped`), `requested_mode`, `mode` (actual mode after any fallback, or `null` when skipped/blocked/failed before completion), `fallback_reason`, and `error`. Early configuration errors (`unknown_skill`, `state_busy`, `sync --json --check`, invalid `--force` combinations) still emit `{"error": ...}` and exit `2`; post-plan refusals (validation, `inactive_registry`, or incompatible shared destinations) return the applied document with `applied: false` (late host copy-edit conflicts add `kind: "conflict"` to `block_reasons` and exit `1`).
+- **Direct multi-host `sync` and `--yes` compatibility.** Multi-host `my-skills sync` runs directly without requiring `--yes`. `--yes` remains accepted as a hidden no-op flag so existing hooks and scripts stay compatible.
+- **Per-skill `sync <SKILL...> --force` escape hatch.** Default `sync` strictly blocks on `DRIFTED`, `CONFLICT`, `UNMANAGED`, `BROKEN`, `FOREIGN`, and `SHARED_DESTINATION`. Pass `my-skills sync <SKILL...> --force` to explicitly overwrite `DRIFTED`, `CONFLICT` (when the canonical directory exists), or `UNMANAGED` (outside canonical/`skills/`) entries, or to force-prune a drifted connection, using atomic backup-and-swap (including regular files). `--force` requires one or more positional `SKILL...` names and refuses bare `sync --force`, `--group` + `--force`, and `--force --check` with exit `2` (`usage`). Without `--host`, `my-skills sync <SKILL> --force` applies to all enabled hosts for that named skill; `block_reasons[].next_actions` always targets `--host <HOST>` so agents and users resolve one host at a time. `--force` never overrides `FOREIGN` (`BLOCK_FOREIGN`), `SHARED_DESTINATION`, shared-destination mode or unselected-peer conflicts, canonical-path overlap (destination equals, contains, or is inside canonical or `skills/`), missing canonical directories (`!source.is_dir()`, including `BROKEN` links and missing-canonical copy conflicts), or inactive registries.
+- **Existing folders are never overwritten by default.** If a host folder already contains an unmanaged directory at the destination path, `my-skills` stops instead of replacing it unless you explicitly run `my-skills sync <SKILL> --force`.
 - **Connections owned by another registry are protected.** A managed connection belongs to the registry whose `skills/` directory contains its recorded `source` path. `sync` silently leaves another registry's connections alone when pruning, `import --from <host> --plan` recommends `skip` for them, and `sync` and `import --from` refuse to modify or overwrite them.
-- **Locally edited copies are protected.** If you edit a copied skill inside a host folder, `sync` flags it and leaves your edits untouched.
+- **Locally edited copies are protected by default.** If you edit a copied skill inside a host folder, `sync` flags it and leaves your edits untouched unless you explicitly run `my-skills sync <SKILL> --force`.
 - **Failed installs roll back.** Each write stages in a temporary folder and swaps into place. If the swap or saving the install state fails, `my-skills` rolls back so you can fix the cause and re-run cleanly. When a committed update, conversion, removal, or `import` succeeds but deleting the temporary backup fails, `my-skills` prints a `warning: cleanup could not remove ...` diagnostic to stderr and keeps the committed result.
 - **Staged copy snapshots, late-edit protection, and shared destinations.** Copy installs, refreshes, link fallbacks, and `link` → `copy` conversions validate and stage from one private check snapshot per skill onto the destination volume. If the canonical skill is edited after the snapshot is taken, the originally checked bytes are installed and the copy is left `STALE`. Updates and conversions away from copy mode also re-hash the installed host directory immediately before moving it aside; if a late host edit changed the digest, that item returns `CONFLICT` (exit `1`), preserves the host edit, and leaves its record untouched. Compatible shared-destination copy aliases across hosts apply once and record all hosts, while incompatible mode aliases isolate and block only that conflicting group. Single-host `sync` blocks with `SHARED_DESTINATION` (`shared_destination`, exit `1`) before writing if a planned `Remove`, `Update`, or `Convert` would alter or delete an entry shared by an unselected recorded peer; pruning one peer while another keeps or refreshes the shared entry succeeds and leaves the shared tree intact until the last peer is removed.
 - **Writer locking (`state.json.lock` and `root.lock`).** Writing commands (`sync`, `bootstrap`, `import --from`, and hook-triggered sync) serialize on `state.json.lock` beside `state.json` (`import --from` acquires `my-skills.toml.edit-lock` first, then `state.json.lock`). After about one second of contention, stderr prints `Waiting for another my-skills command to finish...` once. The wait is capped at 30 seconds; on timeout, writers fail with `error: state is busy: <path>` and exit `2` (`state_busy` in JSON), while `post-*` Git hooks warn on stderr and exit `0` so Git finishes. Implicit active-root writes re-check eligibility under `root.lock` after acquiring `state.json.lock` so a newer `set-root` selection is preserved with a stderr note; explicit `set-root` propagates `root.lock` and write errors (exit `2`). The `MY_SKILLS_STATE_LOCK_TIMEOUT_MS` environment variable is test-only and overrides the wait up to 30 seconds. Readers stay unlocked.

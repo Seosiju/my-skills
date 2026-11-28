@@ -8,9 +8,8 @@ Run `my-skills init-registry [path]` outside the tool repo. The default is
 the active root. Use `--no-defaults` for an empty registry, `--no-git` for a
 plain folder, `--no-hooks` to skip hooks, or `--dry-run` to preview.
 
-Preview host delivery with `my-skills sync --dry-run --json`. Apply the reviewed
-plan with `my-skills sync --json`. Multi-host writes require explicit approval
-and `--yes`.
+Preview host delivery with `my-skills sync --dry-run --json`, then apply with
+`my-skills sync --json` (no `--yes` needed).
 
 ## Registry selection
 

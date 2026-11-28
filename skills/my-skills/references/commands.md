@@ -19,15 +19,18 @@
 ## Reconcile with sync
 
 ```bash
-my-skills sync <name> --host <host> --dry-run --json
-my-skills sync <name> --host <host> --json
+my-skills sync [name...] --dry-run --json
+my-skills sync [name...] --json
 ```
 
-Inspect `actions`, `validation`, `blocked`, `applicable`, and `block_reasons`.
-Dry-run can return 0 for a blocked plan. The applied response adds `applied`,
-`summary`, `cleanup_warnings`, and per-action `result`. Reasons include
-`block_drift`, `block_foreign`, `shared_destination`, `conflict`,
-`inactive_registry`, and `needs_yes`. A successful no-op has `applied: true`.
+`sync` applies directly across enabled hosts without `--yes` (`--yes` remains a
+hidden no-op for older scripts and hooks). Inspect `actions`, `validation`,
+`blocked`, `applicable` (`!blocked`), and `block_reasons`. Dry-run can return 0
+for a blocked plan. The applied response adds `applied`, `summary`,
+`cleanup_warnings`, and per-action `result`. Reasons include `block_drift`,
+`block_foreign`, `shared_destination`, `conflict`, and `inactive_registry`, and
+each blocked entry includes `next_actions: [{intent, command, summary}]` (text
+output prints `hint:` lines). A successful no-op has `applied: true`.
 
 - Sync reconciles enabled skills and prunes obsolete managed connections.
   Use `--no-prune` to keep obsolete connections or `--all` to include disabled skills.
@@ -36,33 +39,46 @@ Dry-run can return 0 for a blocked plan. The applied response adds `applied`,
   Scope `--mode link` or `--mode copy` with `--host <host>` because it applies to every selected host, including Windows agy configured for copy.
 - `my-skills sync --check` detects drift, including pending transitions and
   removals, with a nonzero exit. It runs without writes and cannot use `--json`.
-- A multi-host write requires `--yes` after the user approves the exact plan.
-  Apply a scoped plan by dropping `--dry-run` and keeping the same selection.
+- `my-skills sync <name...> --force` overwrites `DRIFTED`, `CONFLICT` (when the
+  canonical folder exists), and `UNMANAGED` entries, or force-prunes a drifted
+  connection, for explicitly named skills only (marks forced rows `"forced": true`
+  in JSON and `[FORCE]` in dry-run text). Without `--host`, it applies to all
+  enabled hosts for that named skill (`next_actions` always targets `--host <host>`).
+  Bare `sync --force`, `--group` + `--force`, and `--force --check` exit 2
+  (`usage`). `--force` never overrides `FOREIGN`, `SHARED_DESTINATION`,
+  canonical-path overlap, missing canonical (`BROKEN`), or inactive registries.
 
 ## Create and import
 
-`my-skills new <name> [--group <group>] [--host <host>]` registers a disabled
-draft. Use `--description <text>` to set its description and `--dry-run --json`
-to preview it. Edit the canonical file, validate it, and enable it for delivery.
+`my-skills new <name> [--group <group>] [--host <host>] [--description <text>]`
+registers the skill as `enabled = true` and immediately connects it to enabled
+hosts on this machine. Use `--disable` to register disabled, `--no-sync` to skip
+immediate sync, or `--dry-run --json` to preview. Copy-mode hosts (such as
+Windows `agy`) receive the placeholder `SKILL.md` right away and refresh on the
+next `sync` or commit. JSON includes `synced` when immediate sync runs.
 
-`my-skills import <directory> --dry-run --json` previews an external skill
-folder. The source must contain real files. Use `--enable` to opt in to
-delivery. New imports default to disabled.
+`my-skills import <directory> [--dry-run --json]` copies an external skill
+folder (containing real files, no symlinks) into `skills/`. New registrations
+default to `enabled = true` and sync immediately (already-registered skills keep
+their enabled state unless `--enable` or `--disable` is passed). Use `--disable`
+or `--no-sync` to opt out.
 
 ```bash
 my-skills import --from <host> --plan --json
-my-skills import --from <host> <name> --enable --dry-run --json
+my-skills import --from <host> <name> --dry-run --json
 ```
 
 The first command lists candidates. With no name, `--dry-run` also lists them.
-For a named skill, choose `--enable` or `--disable`. Review warnings and
-conflicts before dropping `--dry-run`. Use `--force` only for an explicitly
-approved overwrite. Success JSON includes `canonical_path`, `enabled`, and
-`adopted_host`. Blocked imports return exit 1 with a reason.
+For a named skill, `--enable`/`--disable` is optional (new -> enabled, existing
+-> unchanged unless specified), and `--no-sync` skips immediate sync. Review
+warnings and conflicts before dropping `--dry-run`. Use `--force` only for an
+explicitly approved canonical overwrite. Success JSON includes `canonical_path`,
+`enabled`, `adopted_host`, and `synced` when immediate sync runs. Blocked
+imports return exit 1 with a reason.
 
 ## Usage and configuration errors
 
 Exit 2 with `--json` returns `error: {code, message, hint}` for usage and
 configuration errors. Codes include `usage`, `inactive_registry`, `unknown_skill`,
 `unknown_group`, `unknown_host`, `already_exists`, `invalid_name`, `state_busy`,
-and `config`. Sync confirmation refusals can return the normal plan report.
+and `config`.
