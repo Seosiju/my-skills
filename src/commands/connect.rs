@@ -14,20 +14,20 @@ use crate::check::validate::{ValidationResult, validate_skill, validate_skill_fo
 use crate::cli::*;
 use crate::drive::apply::{self, Connection, CopySnapshot, Outcome, PreparedConnection};
 use crate::drive::hosts::get_host;
-use crate::drive::link::LinkKind;
-use crate::drive::plan::{self, Action, PlanItem, SyncScope};
+use crate::drive::link::{EntryKind, LinkKind, entry_kind};
+use crate::drive::plan::{self, Action, BlockKind, PlanItem, SharedDestinations, SyncScope};
 use crate::drive::state::{State, StateLock, default_state_path};
 use crate::platform::paths::display_path;
 use crate::registry::manifest::{
     CliOverrides, InstallMode, Manifest, Skill, load_manifest, select_names, selected_skills,
 };
-use crate::registry::root::{self, confirm_multi_host_write, resolve_hosts};
+use crate::registry::root::{self, resolve_hosts};
 
 // ---------------------------------------------------------------- sync
 
 pub fn sync(args: &SyncArgs) -> ExitCode {
-    if args.json && args.check {
-        return config_error("sync --json is not supported with --check; use --dry-run --json");
+    if let Some(message) = sync_usage_error(args) {
+        return config_error(message);
     }
     let ConnectManifest {
         manifest,
@@ -43,14 +43,34 @@ pub fn sync(args: &SyncArgs) -> ExitCode {
 
 /// Sync against an already loaded manifest.
 pub fn sync_manifest(manifest: &Manifest, args: &SyncArgs) -> ExitCode {
-    if args.json && args.check {
-        return config_error("sync --json is not supported with --check; use --dry-run --json");
+    if let Some(message) = sync_usage_error(args) {
+        return config_error(message);
     }
     let _state_lock = match lock_state(!args.dry_run && !args.check) {
         Ok(lock) => lock,
         Err(e) => return config_error(e),
     };
     sync_manifest_with_resolution(manifest, args, None, None)
+}
+
+fn sync_usage_error(args: &SyncArgs) -> Option<&'static str> {
+    if args.force {
+        if args.check {
+            return Some("sync --force cannot be combined with --check");
+        }
+        if !args.groups.is_empty() {
+            return Some(
+                "sync --force cannot be combined with --group; name the specific skill(s)",
+            );
+        }
+        if args.skills.is_empty() {
+            return Some("sync --force requires one or more explicit skill names");
+        }
+    }
+    if args.json && args.check {
+        return Some("sync --json is not supported with --check; use --dry-run --json");
+    }
+    None
 }
 
 /// Sync for a caller that already holds the state lock (the post-commit hook).
@@ -68,6 +88,83 @@ pub(crate) struct NextAction {
     pub intent: &'static str,
     pub command: String,
     pub summary: &'static str,
+}
+
+impl NextAction {
+    fn new(intent: &'static str, command: String, summary: &'static str) -> Self {
+        Self {
+            intent,
+            command,
+            summary,
+        }
+    }
+}
+
+fn next_actions_for(item: &PlanItem) -> Vec<NextAction> {
+    let skill = &item.skill;
+    let host = &item.host;
+    let inspect_diff = || {
+        NextAction::new(
+            "inspect_diff",
+            format!("my-skills diff {skill} --host {host} --patch"),
+            "Review changes in the host entry",
+        )
+    };
+    let sync_command = || format!("my-skills sync {skill} --host {host} --force");
+    match item.block_kind {
+        Some(
+            kind @ (BlockKind::DriftedCopy
+            | BlockKind::ConflictCopy
+            | BlockKind::DriftedLink
+            | BlockKind::Unmanaged),
+        ) => {
+            let mut actions = Vec::new();
+            if kind != BlockKind::Unmanaged {
+                actions.push(inspect_diff());
+            }
+            actions.push(NextAction::new(
+                "overwrite_host",
+                sync_command(),
+                "Replace the host entry with the canonical skill",
+            ));
+            if matches!(entry_kind(&item.destination), Ok(EntryKind::Dir)) {
+                actions.push(NextAction::new(
+                    "adopt_host",
+                    format!("my-skills import --from {host} {skill} --force"),
+                    "Import the host directory as the canonical skill",
+                ));
+            }
+            actions
+        }
+        Some(BlockKind::DriftedPrune) => vec![
+            inspect_diff(),
+            NextAction::new(
+                "force_prune",
+                sync_command(),
+                "Remove the locally changed host entry",
+            ),
+        ],
+        Some(BlockKind::Foreign) => vec![NextAction::new(
+            "inspect_owner",
+            "my-skills doctor --quick".into(),
+            "Check which registry is active",
+        )],
+        Some(
+            BlockKind::SharedDestination
+            | BlockKind::SharedModeConflict
+            | BlockKind::SharedIncompatible,
+        ) => vec![NextAction::new(
+            "inspect_manifest",
+            format!("my-skills skills {skill} --json"),
+            "Review the skill's host configuration",
+        )],
+        Some(
+            BlockKind::CanonicalOverlap
+            | BlockKind::MissingCanonical
+            | BlockKind::MismatchedDestination,
+        )
+        | None => Vec::new(),
+    }
 }
 
 #[allow(dead_code)]
@@ -133,9 +230,7 @@ impl ImmediateSyncSummary {
                     if let Some(reason) = &host.reason {
                         println!("    {reason}");
                     }
-                    for action in &host.next_actions {
-                        println!("    hint: {}  # {}", action.command, action.summary);
-                    }
+                    print_next_actions(&host.next_actions);
                 }
                 _ => {
                     let reason = host.reason.as_deref().unwrap_or("failed");
@@ -212,7 +307,7 @@ pub(crate) fn sync_registered_skill(
                     result: "blocked".into(),
                     mode: None,
                     reason: Some(item.reason.clone()),
-                    next_actions: Vec::new(),
+                    next_actions: next_actions_for(item),
                 })
                 .collect(),
         };
@@ -250,7 +345,7 @@ pub(crate) fn sync_registered_skill(
                 .error
                 .clone()
                 .or_else(|| item.action.is_block().then(|| item.reason.clone())),
-            next_actions: Vec::new(),
+            next_actions: next_actions_for(item),
         });
     }
     let blocked = batch
@@ -309,7 +404,8 @@ fn sync_manifest_with_resolution(
         include_orphans: requested.is_empty(),
         prune: !args.no_prune,
     };
-    let mut items = match plan::plan_sync(manifest, &state, &scope, args.mode.map(Into::into)) {
+    let requested_mode = args.mode.map(Into::into);
+    let mut items = match plan::plan_sync(manifest, &state, &scope, requested_mode) {
         Ok(items) => items,
         Err(e) => return config_error(e),
     };
@@ -318,6 +414,23 @@ fn sync_manifest_with_resolution(
     let shared = match plan::group_destinations(manifest, &state, &mut items) {
         Ok(shared) => shared,
         Err(err) => return config_error(err),
+    };
+    let shared = if args.force
+        && refusal.is_none()
+        && resolution
+            .and_then(root::RootResolution::write_refusal)
+            .is_none()
+    {
+        let pass2 = match plan::apply_force(manifest, &state, &mut items, requested_mode) {
+            Ok(shared) => shared,
+            Err(err) => return config_error(err),
+        };
+        SharedDestinations {
+            groups: pass2.groups,
+            incompatible: shared.incompatible || pass2.incompatible,
+        }
+    } else {
+        shared
     };
 
     if args.check {
@@ -372,8 +485,7 @@ fn sync_manifest_with_resolution(
 
     let writes = items.iter().any(|i| i.action.writes());
     let explicit = !requested.is_empty();
-    let mut report =
-        PlanReport::unchecked(&items, resolution, writes && hosts.len() > 1 && !args.yes);
+    let mut report = PlanReport::unchecked(&items, resolution);
     if let Some(refusal) = refusal {
         return report.stop(BatchStop::Inactive(refusal), args.json);
     }
@@ -384,19 +496,14 @@ fn sync_manifest_with_resolution(
         return report.stop(BatchStop::Blocked, args.json);
     }
     let mut state = state;
-    if !args.dry_run {
-        if !writes && !explicit {
-            if args.json {
-                let batch = apply_plan(PreparedPlan::new(&items), &mut state, args.quiet, true);
-                report.print_applied(&batch, None);
-            } else if !args.quiet {
-                print_plan_results_noop(&items);
-            }
-            return exit(items.iter().any(|i| i.action.is_block()));
+    if !args.dry_run && !writes && !explicit {
+        if args.json {
+            let batch = apply_plan(PreparedPlan::new(&items), &mut state, args.quiet, true);
+            report.print_applied(&batch, None);
+        } else if !args.quiet {
+            print_plan_results_noop(&items);
         }
-        if writes && !confirm_multi_host_write(&hosts, args.yes) {
-            return report.stop(BatchStop::NeedsYes, args.json);
-        }
+        return exit(items.iter().any(|i| i.action.is_block()));
     }
 
     let prepared = PreparedPlan::new(&items).with_groups(shared.groups);
@@ -434,7 +541,6 @@ fn sync_manifest_with_resolution(
             if let Some(resolution) = resolution {
                 super::print_would_cache_root(resolution);
             }
-            print_confirmation_hint(&hosts, report.needs_yes);
         }
         return exit(invalid);
     }
@@ -481,7 +587,7 @@ pub fn bootstrap(args: &BootstrapArgs) -> ExitCode {
     if args.dry_run {
         println!("Dry run - bootstrap actions (nothing installed):");
         if !args.skip_skill_install {
-            preview.extend(["--yes".into(), "--dry-run".into()]);
+            preview.push("--dry-run".into());
             println!("  would run: {}", preview.join(" "));
         }
         if !args.no_hooks {
@@ -506,7 +612,6 @@ pub fn bootstrap(args: &BootstrapArgs) -> ExitCode {
             host: args.host.clone(),
             all: args.all,
             mode: args.mode,
-            yes: true,
             ..SyncArgs::default()
         };
         let code = sync_manifest_with_resolution(&manifest, &sync_args, Some(&resolution), None);
@@ -1169,8 +1274,15 @@ fn print_result_line(item: &PlanItem, outcome: Option<&Outcome>) {
             println!("  BLOCKED: {pair}");
             println!("    {}:", item.reason);
             println!("    {}", display_path(&item.destination));
+            print_next_actions(&next_actions_for(item));
         }
         _ => {}
+    }
+}
+
+fn print_next_actions(actions: &[NextAction]) {
+    for action in actions {
+        println!("    hint: {}  # {}", action.command, action.summary);
     }
 }
 
@@ -1188,13 +1300,25 @@ fn print_plan(items: &[PlanItem]) {
         } else {
             ""
         };
-        println!(
-            "  {:16} {} -> {}{tag}  ({})",
-            item.action.label(),
-            item.skill,
-            item.host,
-            item.reason
-        );
+        if item.action.is_block() {
+            println!(
+                "  BLOCKED: {} -> {}{tag}  ({}: {})",
+                item.skill,
+                item.host,
+                item.action.label(),
+                item.reason
+            );
+            print_next_actions(&next_actions_for(item));
+        } else {
+            let forced = if item.forced { " [FORCE]" } else { "" };
+            println!(
+                "  {:16} {} -> {}{tag}  ({}){forced}",
+                item.action.label(),
+                item.skill,
+                item.host,
+                item.reason
+            );
+        }
     }
 }
 
@@ -1204,33 +1328,18 @@ fn print_write_refusal(message: Option<&str>) {
     }
 }
 
-fn print_confirmation_hint(hosts: &[String], needs_yes: bool) {
-    if needs_yes {
-        println!(
-            "Re-run with --yes to apply: this command writes to multiple hosts ({}).",
-            hosts.join(", ")
-        );
-    }
-}
-
 struct PlanReport<'a> {
     items: &'a [PlanItem],
     validation: &'a [ValidationCheck<'a>],
     resolution: Option<&'a root::RootResolution>,
-    needs_yes: bool,
 }
 
 impl<'a> PlanReport<'a> {
-    fn unchecked(
-        items: &'a [PlanItem],
-        resolution: Option<&'a root::RootResolution>,
-        needs_yes: bool,
-    ) -> Self {
+    fn unchecked(items: &'a [PlanItem], resolution: Option<&'a root::RootResolution>) -> Self {
         Self {
             items,
             validation: &[],
             resolution,
-            needs_yes,
         }
     }
 
@@ -1261,7 +1370,7 @@ impl<'a> PlanReport<'a> {
     fn json_payload(&self, refusal: Option<&str>) -> Value {
         let mut reasons = Vec::new();
         if let Some(message) = refusal {
-            reasons.push(block_reason(None, None, "inactive_registry", message));
+            reasons.push(block_reason(None, None, "inactive_registry", message, &[]));
         }
         reasons.extend(
             self.validation
@@ -1273,6 +1382,7 @@ impl<'a> PlanReport<'a> {
                         check.host,
                         "validation",
                         &check.errors.join("\n"),
+                        &[],
                     )
                 }),
         );
@@ -1286,24 +1396,17 @@ impl<'a> PlanReport<'a> {
                         Some(&item.host),
                         &item.action.label().to_ascii_lowercase(),
                         &item.reason,
+                        &next_actions_for(item),
                     )
                 }),
         );
         let blocked = !reasons.is_empty();
-        if self.needs_yes {
-            reasons.push(block_reason(
-                None,
-                None,
-                "needs_yes",
-                "this command writes to multiple hosts and requires --yes",
-            ));
-        }
         json!({
             "actions": self.items.iter().map(plan_row).collect::<Vec<_>>(),
             "registry": self.resolution.map(root::RootResolution::meta),
             "dry_run": true,
             "blocked": blocked,
-            "applicable": !blocked && !self.needs_yes,
+            "applicable": !blocked,
             "block_reasons": reasons,
             "validation": self.validation,
         })
@@ -1312,7 +1415,6 @@ impl<'a> PlanReport<'a> {
     fn stop(&self, reason: BatchStop<'_>, json: bool) -> ExitCode {
         let code = match reason {
             BatchStop::Blocked => ExitCode::from(1),
-            BatchStop::NeedsYes => ExitCode::from(2),
             BatchStop::Inactive(message) => {
                 eprintln!("error: {message}");
                 ExitCode::from(2)
@@ -1351,6 +1453,7 @@ impl<'a> PlanReport<'a> {
                     Some(&item.host),
                     "conflict",
                     error,
+                    &next_actions_for(item),
                 ));
             }
         }
@@ -1373,16 +1476,21 @@ impl<'a> PlanReport<'a> {
 #[derive(Clone, Copy)]
 enum BatchStop<'a> {
     Blocked,
-    NeedsYes,
     Inactive(&'a str),
 }
 
-fn block_reason(skill: Option<&str>, host: Option<&str>, kind: &str, message: &str) -> Value {
-    json!({"skill": skill, "host": host, "kind": kind, "message": message})
+fn block_reason(
+    skill: Option<&str>,
+    host: Option<&str>,
+    kind: &str,
+    message: &str,
+    next_actions: &[NextAction],
+) -> Value {
+    json!({"skill": skill, "host": host, "kind": kind, "message": message, "next_actions": next_actions})
 }
 
 fn plan_row(item: &PlanItem) -> Value {
-    json!({
+    let mut row = json!({
         "skill": item.skill,
         "host": item.host,
         "action": item.action.label(),
@@ -1390,7 +1498,11 @@ fn plan_row(item: &PlanItem) -> Value {
         "mode": mode_label(item.mode),
         "source": display_path(&item.source),
         "destination": display_path(&item.destination),
-    })
+    });
+    if item.forced {
+        row["forced"] = json!(true);
+    }
+    row
 }
 
 fn print_json(payload: &Value) {
@@ -1433,6 +1545,8 @@ mod tests {
             reason: String::new(),
             mode: InstallMode::Copy,
             source_hash: None,
+            forced: false,
+            block_kind: None,
         };
         let items = std::slice::from_ref(&item);
         let applied = apply_plan(PreparedPlan::new(items), &mut state, false, false);
