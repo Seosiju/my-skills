@@ -37,35 +37,88 @@ mod registry_import {
     }
 
     #[test]
-    fn import_registers_new_skill_disabled_with_enabled_targets() {
+    fn import_registers_new_skill_enabled_and_syncs_enabled_targets() {
         let fixture = Fixture::repo();
         let source = external(&fixture, "# Import\n");
-        import(&fixture, &source).assert().success().stderr("").stdout(format!(
-        "imported: brand -> {}\nregistered: brand (disabled)\nNext: `my-skills enable brand`, then `my-skills sync brand --host <host>`.\n",
-        plain(&fixture.canonical("brand"))
-    ));
-        assert_registration(&fixture, false, &["claude", "codex"]);
+        let output = import(&fixture, &source).assert().success().stderr("");
+        let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+        assert!(
+            stdout.contains(&format!(
+                "imported: brand -> {}\nregistered: brand (enabled)\n",
+                plain(&fixture.canonical("brand"))
+            )),
+            "{stdout}"
+        );
+        assert!(stdout.contains("created: brand -> claude"), "{stdout}");
+        assert!(stdout.contains("created: brand -> codex"), "{stdout}");
+        assert!(!stdout.contains("my-skills sync"), "{stdout}");
+        assert!(!stdout.contains("my-skills enable"), "{stdout}");
+        assert_registration(&fixture, true, &["claude", "codex"]);
+        assert!(fixture.host("claude").join("brand/SKILL.md").is_file());
+        assert!(fixture.host("codex").join("brand/SKILL.md").is_file());
     }
 
     #[test]
-    fn import_enable_registers_new_skill_enabled() {
+    fn import_enable_and_opt_out_flags_behave_as_expected() {
+        // Explicit --enable still registers enabled and syncs immediately.
         let fixture = Fixture::repo();
         let source = external(&fixture, "# Import\n");
         import(&fixture, &source)
             .arg("--enable")
             .assert()
             .success()
-            .stdout(predicate::str::contains(
-                "Next: `my-skills sync brand --host <host>`.",
-            ));
+            .stdout(predicate::str::contains("created: brand -> claude"))
+            .stdout(predicate::str::contains("my-skills sync").not());
         assert_registration(&fixture, true, &["claude", "codex"]);
+
+        // --disable registers disabled and skips immediate sync.
+        let fixture = Fixture::repo();
+        let source = external(&fixture, "# Import\n");
+        import(&fixture, &source)
+            .args(["--disable", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("  would register as: disabled"))
+            .stdout(predicate::str::contains("  would sync: skipped (disabled)"));
+        import(&fixture, &source)
+            .arg("--disable")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("registered: brand (disabled)"))
+            .stdout(predicate::str::contains(
+                "Next: `my-skills enable brand`, then `my-skills sync brand`.",
+            ));
+        assert_registration(&fixture, false, &["claude", "codex"]);
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.state().exists());
+
+        // --no-sync registers enabled and skips immediate sync.
+        let fixture = Fixture::repo();
+        let source = external(&fixture, "# Import\n");
+        import(&fixture, &source)
+            .args(["--no-sync", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("  would register as: enabled"))
+            .stdout(predicate::str::contains(
+                "  would sync: skipped (--no-sync)",
+            ));
+        let res = json(import(&fixture, &source).args(["--no-sync", "--json"]));
+        assert_eq!(res["enabled"], true);
+        assert!(res.get("synced").is_none());
+        assert_registration(&fixture, true, &["claude", "codex"]);
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.state().exists());
     }
 
     #[test]
     fn imported_skill_works_with_enable_skills_and_sync_surfaces() {
         let fixture = Fixture::repo();
         let source = external(&fixture, "# Import\n");
-        import(&fixture, &source).assert().success();
+        import(&fixture, &source)
+            .arg("--disable")
+            .assert()
+            .success();
         fixture
             .command()
             .args(["enable", "brand"])
@@ -93,10 +146,16 @@ mod registry_import {
     fn import_registers_when_canonical_directory_is_identical_but_unregistered() {
         let fixture = Fixture::repo();
         let source = identical(&fixture);
-        import(&fixture, &source).assert().success().stdout(
-            "up to date: brand already matches the canonical skill\nregistered: brand (disabled)\n",
-        );
-        assert_registration(&fixture, false, &["claude", "codex"]);
+        import(&fixture, &source)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "up to date: brand already matches the canonical skill\nregistered: brand (enabled)\n",
+            ))
+            .stdout(predicate::str::contains("created: brand -> claude"))
+            .stdout(predicate::str::contains("created: brand -> codex"));
+        assert_registration(&fixture, true, &["claude", "codex"]);
+        assert!(fixture.host("claude").join("brand/SKILL.md").is_file());
     }
 
     fn identical(fixture: &Fixture) -> std::path::PathBuf {
@@ -131,6 +190,21 @@ mod registry_import {
         existing_registration(&fixture, true);
         import(&fixture, &source).assert().success();
         assert_registration(&fixture, true, &["claude"]);
+        assert!(fixture.host("claude").join("brand/SKILL.md").is_file());
+        assert!(!fixture.host("codex").exists());
+    }
+
+    #[test]
+    fn import_preserves_existing_disabled_skill_without_enable() {
+        let fixture = Fixture::repo();
+        let source = identical(&fixture);
+        existing_registration(&fixture, false);
+        let res = json(import(&fixture, &source).arg("--json"));
+        assert_eq!(res["enabled"], false);
+        assert!(res.get("synced").is_none());
+        assert_registration(&fixture, false, &["claude"]);
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.state().exists());
     }
 
     #[test]
@@ -172,7 +246,7 @@ mod registry_import {
         let source = identical(&fixture);
         overlay(&fixture);
         import(&fixture, &source).assert().success();
-        assert_registration(&fixture, false, &["claude", "codex"]);
+        assert_registration(&fixture, true, &["claude", "codex"]);
     }
 
     #[test]
@@ -221,7 +295,7 @@ mod registry_import {
                 fs::read(fixture.canonical("brand").join("SKILL.md")).unwrap(),
                 content.as_bytes()
             );
-            assert_registration(&fixture, false, &["claude", "codex"]);
+            assert_registration(&fixture, true, &["claude", "codex"]);
         }
     }
 
@@ -273,8 +347,9 @@ mod registry_import {
             fs::read(fixture.canonical("brand").join("SKILL.md")).unwrap(),
             fs::read(source.join("SKILL.md")).unwrap()
         );
-        assert!(!fixture.host("claude").exists());
-        assert!(!fixture.state().exists());
+        assert!(fixture.host("claude").join("brand/SKILL.md").is_file());
+        assert!(fixture.host("codex").join("brand/SKILL.md").is_file());
+        assert!(fixture.state().is_file());
     }
 
     #[test]
@@ -572,15 +647,24 @@ mod registry_import {
         let fixture = Fixture::repo();
         let source = host_skill(&fixture, "example");
         let contents = fs::read(source.join("SKILL.md")).unwrap();
-        import_from(&fixture)
-        .args(["example", "--enable"])
-        .assert()
-        .success()
-        .stderr("")
-        .stdout(format!(
-            "imported: example -> {} (enabled)\nadopted: example -> claude\nNext: `my-skills sync example --host <host>`.\n",
-            plain(&fixture.canonical("example"))
-        ));
+        // Default `import --from <host> <skill>` needs neither --enable nor --disable,
+        // registers enabled, adopts source host, and immediately connects other enabled hosts.
+        let output = import_from(&fixture)
+            .args(["example"])
+            .assert()
+            .success()
+            .stderr("");
+        let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+        assert!(
+            stdout.contains(&format!(
+                "imported: example -> {} (enabled)\nadopted: example -> claude\n",
+                plain(&fixture.canonical("example"))
+            )),
+            "{stdout}"
+        );
+        assert!(stdout.contains("unchanged: example -> claude"), "{stdout}");
+        assert!(stdout.contains("created: example -> codex"), "{stdout}");
+        assert!(!stdout.contains("my-skills sync"), "{stdout}");
         let settings = fixture.config();
         let row = &settings["skills"]["example"];
         assert_eq!(row["enabled"].as_bool(), Some(true));
@@ -598,7 +682,7 @@ mod registry_import {
             contents
         );
         assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), contents);
-        assert!(!fixture.host("codex").exists());
+        assert!(fixture.host("codex").join("example/SKILL.md").is_file());
         let state = my_skills::drive::state::State::load(Some(&fixture.state())).unwrap();
         let record = state.get("example", "claude").unwrap();
         assert_eq!(record.source_type, "host");
@@ -613,17 +697,15 @@ mod registry_import {
 
         let catalog = json(fixture.command().args(["skills", "--json"]));
         let row = &catalog["skills"][0];
+        assert_eq!(row["status"], json!({"claude": "FRESH", "codex": "FRESH"}));
         assert_eq!(
-            row["status"],
-            json!({"claude": "FRESH", "codex": "MISSING"})
+            row["connections"]["claude"],
+            json!({"mode": "copy", "link_kind": null, "fallback_reason": null})
         );
-        assert_eq!(
-            row["connections"],
-            json!({
-                "claude": {"mode": "copy", "link_kind": null, "fallback_reason": null},
-                "codex": {"mode": null, "link_kind": null, "fallback_reason": null}
-            })
-        );
+        assert!(matches!(
+            row["connections"]["codex"]["mode"].as_str(),
+            Some("link" | "copy")
+        ));
         assert!(row.get("provenance").is_none());
     }
 
@@ -632,7 +714,7 @@ mod registry_import {
         let fixture = Fixture::repo();
         host_skill(&fixture, "example");
         import_from(&fixture)
-            .args(["example", "--enable"])
+            .args(["example", "--enable", "--no-sync"])
             .assert()
             .success();
         fixture
@@ -694,13 +776,14 @@ mod registry_import {
             .assert()
             .success()
             .stdout(predicate::str::contains(
-                "Next: `my-skills enable brand`, then `my-skills sync brand --host <host>`.",
+                "Next: `my-skills enable brand`, then `my-skills sync brand`.",
             ));
         assert_eq!(
             fixture.config()["skills"]["brand"]["enabled"].as_bool(),
             Some(false)
         );
         assert!(fixture.canonical("brand").join("SKILL.md").is_file());
+        assert!(!fixture.host("codex").exists());
     }
 
     #[test]
@@ -801,17 +884,12 @@ mod registry_import {
     }
 
     #[test]
-    fn import_from_host_requires_skill_and_enable_or_disable_for_apply() {
+    fn import_from_host_requires_skill_and_rejects_conflicting_flags() {
         let fixture = Fixture::repo();
         import_from(&fixture)
             .assert()
             .code(2)
             .stderr("error: import --from requires a skill name unless --plan is used\n");
-        import_from(&fixture)
-            .arg("brand")
-            .assert()
-            .code(2)
-            .stderr("error: import --from requires either --enable or --disable\n");
         import_from(&fixture)
             .args(["brand", "--enable", "--disable"])
             .assert()
@@ -884,6 +962,7 @@ mod registry_import {
                     )))
                     .and(predicate::str::contains("  would register as: enabled"))
                     .and(predicate::str::contains("  would adopt from: claude"))
+                    .and(predicate::str::contains("  would sync to: claude, codex"))
                     .and(predicate::str::contains("as the active registry")),
             );
 
@@ -931,7 +1010,7 @@ mod registry_import {
                 "registry": {"path": plain(&fixture.registry), "source": "env"},
                 "skill": "brand",
                 "canonical_path": canonical,
-                "enabled": false,
+                "enabled": true,
                 "adopted_host": null,
                 "identical": false,
                 "overwritten": false,
@@ -943,24 +1022,26 @@ mod registry_import {
 
         let applied = json(import(&fixture, &source).args(["--enable", "--json"]));
         assert_eq!(
-            applied,
-            json!({
-                "registry": {"path": plain(&fixture.registry), "source": "env"},
-                "skill": "brand",
-                "canonical_path": canonical,
-                "enabled": true,
-                "adopted_host": null,
-                "identical": false,
-                "overwritten": false,
-                "warnings": [],
-                "dry_run": false,
-            })
+            applied["registry"],
+            json!({"path": plain(&fixture.registry), "source": "env"})
         );
+        assert_eq!(applied["skill"], "brand");
+        assert_eq!(applied["canonical_path"], canonical);
+        assert_eq!(applied["enabled"], true);
+        assert_eq!(applied["adopted_host"], Value::Null);
+        assert_eq!(applied["identical"], false);
+        assert_eq!(applied["overwritten"], false);
+        assert_eq!(applied["warnings"], json!([]));
+        assert_eq!(applied["dry_run"], false);
+        assert_eq!(applied["synced"]["ok"], true);
+        assert_eq!(applied["synced"]["blocked"], false);
+        assert_eq!(applied["synced"]["hosts"].as_array().unwrap().len(), 2);
 
         let same = json(import(&fixture, &source).arg("--json"));
         assert_eq!(same["identical"], true);
         assert_eq!(same["overwritten"], false);
         assert_eq!(same["dry_run"], false);
+        assert_eq!(same["synced"]["ok"], true);
 
         // Different canonical without --force -> exit 1 blocked JSON.
         let changed = external(&fixture, "# Changed\n");
@@ -1038,10 +1119,6 @@ mod registry_import {
             (
                 &["import", "--from", "claude", "--json"][..],
                 "import --from requires a skill name unless --plan is used",
-            ),
-            (
-                &["import", "--from", "claude", "brand", "--json"][..],
-                "import --from requires either --enable or --disable",
             ),
         ] {
             let out = fixture
@@ -1345,34 +1422,197 @@ mod registry_import {
         let overwritten =
             json(import_from(&fixture).args(["brand", "--enable", "--force", "--json"]));
         assert_eq!(
-            overwritten,
-            json!({
-                "registry": {"path": plain(&fixture.registry), "source": "env"},
-                "skill": "brand",
-                "canonical_path": plain(&fixture.canonical("brand")),
-                "enabled": true,
-                "adopted_host": "claude",
-                "identical": false,
-                "overwritten": true,
-                "warnings": [],
-                "dry_run": false,
-            })
+            overwritten["registry"],
+            json!({"path": plain(&fixture.registry), "source": "env"})
+        );
+        assert_eq!(overwritten["skill"], "brand");
+        assert_eq!(
+            overwritten["canonical_path"],
+            plain(&fixture.canonical("brand"))
+        );
+        assert_eq!(overwritten["enabled"], true);
+        assert_eq!(overwritten["adopted_host"], "claude");
+        assert_eq!(overwritten["identical"], false);
+        assert_eq!(overwritten["overwritten"], true);
+        assert_eq!(overwritten["warnings"], json!([]));
+        assert_eq!(overwritten["dry_run"], false);
+        assert_eq!(overwritten["synced"]["ok"], true);
+        assert_eq!(overwritten["synced"]["blocked"], false);
+        let hosts = overwritten["synced"]["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 2, "{overwritten}");
+        assert_eq!(
+            hosts.iter().find(|h| h["host"] == "claude").unwrap()["result"],
+            "unchanged"
+        );
+        assert_eq!(
+            hosts.iter().find(|h| h["host"] == "codex").unwrap()["result"],
+            "created"
         );
 
         let identical = json(import_from(&fixture).args(["brand", "--enable", "--json"]));
         assert_eq!(
-            identical,
-            json!({
-                "registry": {"path": plain(&fixture.registry), "source": "env"},
-                "skill": "brand",
-                "canonical_path": plain(&fixture.canonical("brand")),
-                "enabled": true,
-                "adopted_host": "claude",
-                "identical": true,
-                "overwritten": false,
-                "warnings": [],
-                "dry_run": false,
-            })
+            identical["registry"],
+            json!({"path": plain(&fixture.registry), "source": "env"})
         );
+        assert_eq!(identical["skill"], "brand");
+        assert_eq!(
+            identical["canonical_path"],
+            plain(&fixture.canonical("brand"))
+        );
+        assert_eq!(identical["enabled"], true);
+        assert_eq!(identical["adopted_host"], "claude");
+        assert_eq!(identical["identical"], true);
+        assert_eq!(identical["overwritten"], false);
+        assert_eq!(identical["warnings"], json!([]));
+        assert_eq!(identical["dry_run"], false);
+        assert_eq!(identical["synced"]["ok"], true);
+        assert_eq!(identical["synced"]["blocked"], false);
+        for host in identical["synced"]["hosts"].as_array().unwrap() {
+            assert_eq!(host["result"], "unchanged", "{identical}");
+        }
+    }
+
+    #[test]
+    fn import_from_host_preserves_existing_disabled_without_enable() {
+        let fixture = Fixture::repo();
+        host_skill(&fixture, "brand");
+        // Register brand as disabled first.
+        import_from(&fixture)
+            .args(["brand", "--disable"])
+            .assert()
+            .success();
+        assert!(!fixture.host("codex").exists());
+
+        // Re-importing without --enable keeps it disabled and skips syncing codex.
+        let res = json(import_from(&fixture).args(["brand", "--json"]));
+        assert_eq!(res["enabled"], false);
+        assert_eq!(res["adopted_host"], "claude");
+        assert!(res.get("synced").is_none());
+        assert_eq!(
+            fixture.config()["skills"]["brand"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert!(!fixture.host("codex").exists());
+    }
+
+    #[test]
+    fn import_partial_block_keeps_canonical_and_registration_and_exits_1() {
+        let fixture = Fixture::repo();
+        let source = external(&fixture, "# Brand\n");
+        let unmanaged = fixture.host("codex").join("brand");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("local.txt"), "keep").unwrap();
+
+        let out = import(&fixture, &source).arg("--json").assert().code(1);
+        let payload: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(payload["skill"], "brand");
+        assert_eq!(payload["enabled"], true);
+        assert_eq!(payload["synced"]["ok"], false);
+        assert_eq!(payload["synced"]["blocked"], true);
+        let hosts = payload["synced"]["hosts"].as_array().unwrap();
+        assert_eq!(
+            hosts.iter().find(|h| h["host"] == "claude").unwrap()["result"],
+            "created"
+        );
+        assert_eq!(
+            hosts.iter().find(|h| h["host"] == "codex").unwrap()["result"],
+            "blocked"
+        );
+        assert!(fixture.canonical("brand").join("SKILL.md").is_file());
+        assert_eq!(
+            fixture.config()["skills"]["brand"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(fixture.host("claude").join("brand/SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(unmanaged.join("local.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn import_path_with_busy_state_lock_keeps_canonical_and_exits_1_with_json_error() {
+        let fixture = Fixture::repo();
+        let source = external(&fixture, "# Brand\n");
+        let lock_path = fixture.state().with_file_name("state.json.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        FileExt::lock(&lock_file).unwrap();
+
+        let out = import(&fixture, &source)
+            .env("MY_SKILLS_STATE_LOCK_TIMEOUT_MS", "0")
+            .arg("--json")
+            .assert()
+            .code(1);
+        drop(lock_file);
+
+        let payload: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(payload["skill"], "brand");
+        assert_eq!(payload["enabled"], true);
+        assert_eq!(payload["synced"]["ok"], false);
+        assert_eq!(payload["synced"]["blocked"], true);
+        let error = payload["synced"]["error"].as_str().unwrap();
+        assert!(error.contains("state is busy"), "{error}");
+        assert!(
+            error.contains("retry with 'my-skills sync brand'"),
+            "{error}"
+        );
+        assert!(fixture.canonical("brand").join("SKILL.md").is_file());
+        assert_eq!(
+            fixture.config()["skills"]["brand"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(!fixture.registry.join("my-skills.toml.edit-lock").exists());
+    }
+
+    #[test]
+    fn import_local_overlay_disable_skips_sync_even_with_enable_and_busy_state_lock() {
+        let fixture = Fixture::repo();
+        let source = external(&fixture, "# Brand\n");
+        fs::write(
+            fixture.registry.join("my-skills.local.toml"),
+            "[skills.brand]\nenabled = false\n",
+        )
+        .unwrap();
+
+        import(&fixture, &source)
+            .args(["--enable", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("  would sync: skipped (disabled)"));
+
+        let lock_path = fixture.state().with_file_name("state.json.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        FileExt::lock(&lock_file).unwrap();
+
+        let out = import(&fixture, &source)
+            .env("MY_SKILLS_STATE_LOCK_TIMEOUT_MS", "0")
+            .args(["--enable", "--json"])
+            .assert()
+            .success();
+        drop(lock_file);
+
+        let payload: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(payload["skill"], "brand");
+        assert_eq!(payload["enabled"], true);
+        assert!(payload.get("synced").is_none(), "{payload}");
+        assert!(fixture.canonical("brand").join("SKILL.md").is_file());
+        assert_eq!(
+            fixture.config()["skills"]["brand"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(!fixture.host("claude").exists());
+        assert!(!fixture.host("codex").exists());
     }
 }
