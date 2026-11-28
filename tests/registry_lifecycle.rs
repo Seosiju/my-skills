@@ -39,7 +39,7 @@ mod registry_init {
         let readme = fs::read_to_string(fixture.registry.join("README.md")).unwrap();
         assert!(readme.contains("my-skills skills <name> --json"));
         assert!(readme.contains("my-skills sync --dry-run"));
-        assert!(readme.contains("my-skills sync\n"));
+        assert!(readme.lines().any(|line| line == "my-skills sync"));
         assert!(!readme.contains("my-skills sync --yes"));
         assert!(!readme.contains("my-skills resolve"));
         assert!(!readme.contains("my-skills install"));
