@@ -473,7 +473,6 @@ mod agent_ux_output {
     use crate::common::{Fixture, MANIFEST};
     use crate::common::{stdout, stdout_json};
     use my_skills::platform::paths;
-    use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
     #[cfg(windows)]
     use serde_json::Value;
@@ -696,40 +695,32 @@ mod agent_ux_output {
     }
 
     #[test]
-    fn clean_previews_show_whether_multi_host_confirmation_is_needed() {
+    fn clean_multi_host_previews_are_applicable_with_or_without_yes() {
         let fixture = registry(true);
         let value = stdout_json(&dry_run(&fixture, "sync").arg("--json").assert().success());
         assert_eq!(value["blocked"], false);
-        assert_eq!(value["applicable"], false);
-        assert_eq!(value["block_reasons"][0]["kind"], "needs_yes");
+        assert_eq!(value["applicable"], true);
+        assert!(value["block_reasons"].as_array().unwrap().is_empty());
         assert_eq!(value["registry"]["source"], "env");
         assert_eq!(
             value["registry"]["path"],
             paths::display_path(&fixture.registry)
         );
         assert_eq!(value["actions"].as_array().unwrap().len(), 2);
-        fixture
-            .command()
-            .arg("sync")
-            .assert()
-            .code(2)
-            .stderr(contains("writes to multiple hosts"));
-
-        let value = stdout_json(
+        let legacy = stdout_json(
             &dry_run(&fixture, "sync")
                 .args(["--json", "--yes"])
                 .assert()
                 .success(),
         );
-        assert_eq!(value["blocked"], false);
-        assert_eq!(value["applicable"], true);
+        assert_eq!(value, legacy);
         assert!(value.get("audit").is_none());
         assert!(value["block_reasons"].as_array().unwrap().is_empty());
         assert!(!fixture.root.join("hosts").exists());
 
-        fixture.command().args(["sync", "--yes"]).assert().success();
+        fixture.command().arg("sync").assert().success();
         let value = stdout_json(&dry_run(&fixture, "sync").arg("--json").assert().success());
-        assert_eq!(value["applicable"], true, "no writes need confirmation");
+        assert_eq!(value["applicable"], true);
     }
 
     #[test]
@@ -793,6 +784,7 @@ mod agent_ux_output {
                 "host": null,
                 "kind": "inactive_registry",
                 "message": message,
+                "next_actions": [],
             }])
         );
         assert_eq!(plan["actions"][0]["action"], "CREATE");
@@ -897,11 +889,10 @@ mod agent_ux_output {
     }
 
     #[test]
-    fn multi_host_confirmation_is_the_last_line_of_text_plans() {
+    fn multi_host_text_plans_omit_confirmation() {
         let fixture = registry(true);
         let expected =
             "Re-run with --yes to apply: this command writes to multiple hosts (claude, codex).";
-        let mut last_lines = Vec::new();
         for args in [
             &["sync", "--dry-run"][..],
             &["sync", "--mode", "link", "--dry-run"][..],
@@ -914,19 +905,15 @@ mod agent_ux_output {
                 .success()
                 .stdout(contains("as the active registry"));
             assert!(!stdout(&out).starts_with("BLOCKED:"));
-            last_lines.push(stdout(&out).lines().last().unwrap().to_owned());
-            fixture
+            assert!(!stdout(&out).contains(expected));
+            let legacy = fixture
                 .command()
+                .env_remove("MY_SKILLS_ROOT")
                 .args(args)
                 .arg("--yes")
                 .assert()
-                .success()
-                .stdout(contains(expected).not());
+                .success();
+            assert_eq!(stdout(&out), stdout(&legacy));
         }
-        assert_eq!(last_lines, [expected; 2]);
-
-        fixture.command().args(["sync", "--yes"]).assert().success();
-        let noop = dry_run(&fixture, "sync").assert().success();
-        assert!(!stdout(&noop).contains(expected));
     }
 }

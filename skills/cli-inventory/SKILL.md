@@ -1,120 +1,74 @@
 ---
 name: cli-inventory
-description: Scans the CLI commands you deliberately installed on this machine — your service CLIs (gh→GitHub, twg→Atlassian, gcloud→Google Cloud, ...), the individual tools in your user bin dirs, and your top-level Homebrew formulae — with each one's version, source, and path, recorded to a shared inventory you read back quickly. Skips the thousands of library/script executables so the summary stays small. Use to learn which command drives a service, confirm a tool is installed, or get a compact picture of your toolkit before a workflow.
+description: Scans CLI commands deliberately installed on this machine — service CLIs (gh→GitHub, gcloud→Google Cloud, aws→AWS, ...), user bin tools, and top-level Homebrew formulae — recording version, source, and path to a shared inventory. Use to find which command drives a service, confirm installs, or review your toolkit.
 ---
 
 # CLI Inventory
 
-Lists the CLI commands you **deliberately installed** on this machine — not the
-thousands of library shims and system scripts on `PATH`, just the things you
-actually invoke — each with its version, source, and path. The result is a few
-dozen rows you read once instead of re-probing tools, so you can find which
-command drives a service and use it without errors, cheaply.
+Lists the CLI commands **deliberately installed** on this machine — not every
+library shim on `PATH` — each with its version, source, and path. Output is
+grouped so signal stays on top:
 
-The output is grouped so signal stays on top:
+1. **Service CLIs** — labelled CLIs that drive a service (GitHub, cloud,
+   container, or agent tools), resolved live by command name.
+2. **Other user-installed commands** — binaries in user bin dirs
+   (`~/.local/bin`, `~/bin`, `~/.cargo/bin`, active node bin).
+3. **Homebrew tools** — top-level (leaf) formulae, one row per formula.
 
-1. **Service CLIs** — the labelled CLIs that drive a service (GitHub, Jira, a
-   cloud, an MCP/agent tool), resolved live by command name.
-2. **Other user-installed commands** — individual binaries in your user bin
-   directories (`~/.local/bin`, `~/bin`, `~/.cargo/bin`, the active node bin).
-3. **Homebrew tools** — your top-level (leaf) formulae, one row each.
-
-A newly installed command lands in one of these places, so it shows up on the
-next scan automatically — there is no hand-curated whitelist that hides what you
-forgot to add. The canonical skill holds only the scan *method* and two small
-edit points (`SERVICE_LABELS`, `EXCLUDE`); everything machine-specific — the
-resolved paths, versions, the full raw scan — is machine-local data at the
-shared data root and is never committed.
-
-When you report the inventory back to the user, write your summary in the
-user's conversation language (e.g. Korean if they are writing in Korean). Keep
-command names, versions, paths, and the group headings' meaning intact — only
-the surrounding prose is localized.
+New installs appear automatically on the next scan. When reporting back to the
+user, summarize in their conversation language while keeping command names,
+versions, paths, and group meanings intact.
 
 ## When to use
 
-- When you need to know which command drives a service here ("what do I call to
-  work with GitHub / Jira / Google Cloud?").
-- Before driving a tool, to confirm it is installed and read its version and
-  path without probing the tool yourself.
-- When you want a compact picture of your deliberately-installed toolkit. (The
-  raw, full scan — every PATH executable, every package — still lives in
-  `inventory.json`.)
+- Learn which command drives a service here (e.g., GitHub, Google Cloud, AWS).
+- Confirm a tool is installed and check its version/path without re-probing.
+- Get a compact view of your toolkit (`inventory.json` holds the full raw scan).
 
-## What is listed (and the two edit points)
+## Customization
 
-The scan derives the list from where deliberate installs land, so you do not
-maintain a catalog of what exists. Two optional knobs at the top of
-[the scan script](scripts/scan_tools.py) shape the output:
+Edit three optional constants at the top of [scripts/scan_tools.py](scripts/scan_tools.py):
 
-- **`SERVICE_LABELS`** — `command → service` annotations (`gh`→GitHub,
-  `twg`→Atlassian). A labelled command that is installed is lifted into the
-  **Service CLIs** table; everything else still appears below, so a missing
-  label never hides a tool. Add a line to call a command out.
-- **`EXCLUDE`** — glob patterns for internal noise to drop entirely
-  (default `omo-*`, oh-my-claudecode's hook scripts).
-
-Columns: `name` (the command, or formula name for Homebrew leaves), `service`
-(Service CLIs only), `version`, `source` (`brew` / `npm` / `local` / `cargo` /
-`PATH` / …), and `path`. Homebrew leaves are listed one row per *formula*, not
-per shipped binary, so a multi-binary formula like `coreutils` counts once.
+- **`SERVICE_LABELS`** — `command → service` annotations (e.g., `gh`→GitHub).
+  Installed labelled commands move to **Service CLIs**; unlabelled tools still
+  appear below.
+- **`EXCLUDE`** — glob patterns for internal noise to omit (empty by default).
+- **`EXPECTED`** — commonly needed tools checked as present or missing.
 
 ## Where the inventory lives
 
-The inventory is stored at the **shared data root**, not inside this skill
-directory. It is the same machine-local location every host shares, so Claude
-Code, Codex, and Antigravity CLI all read the one inventory:
+Stored at the shared **machine-local data root** (never committed), shared across
+Claude Code, Codex, and Antigravity CLI:
 
-1. If the `my-skills` CLI is available, run `my-skills data-path cli-inventory`
-   (add `--create` to make it on first use). Use the path it prints.
-2. Otherwise follow the rule directly: `$XDG_DATA_HOME/my-skills/cli-inventory`
-   if `XDG_DATA_HOME` is set, else `~/.local/share/my-skills/cli-inventory`.
+1. Run `my-skills data-path cli-inventory` (add `--create` on first use).
+2. Without the CLI, use `$XDG_DATA_HOME/my-skills/cli-inventory` or
+   `~/.local/share/my-skills/cli-inventory`.
 
-Two files live there: `inventory.md` (a readable summary) and `inventory.json`
-(the complete record). Both are machine-local and never committed.
+Two files live there: `inventory.md` (compact summary) and `inventory.json`
+(complete record including `path_tools` and package lists).
 
 ## Reading the inventory (do this first)
 
-For a quick lookup, read `inventory.md` from the data root. It leads with the
-three command groups (Service CLIs, other user commands, Homebrew leaves), then
-an "expected tools" present/missing check and per-manager package *counts*. The
-full package lists and the complete PATH executable map (`path_tools`) stay in
-`inventory.json` so the readable summary stays cheap to read.
+Read `inventory.md` from the data root first for the three command tables,
+expected-tool check, and package counts. Use `inventory.json` when you need full
+package lists or every `PATH` executable. If neither file exists, run a scan.
 
-If neither file exists yet, the machine has not been scanned — run the scan
-below, then read the result.
+## Refreshing the inventory
 
-## Refreshing the inventory (scan the machine)
-
-Run [the scan script](scripts/scan_tools.py) to re-discover what is installed
-and rewrite both files at the data root:
+Run [scripts/scan_tools.py](scripts/scan_tools.py) to re-scan and rewrite both files:
 
 ```bash
 python3 scripts/scan_tools.py
 ```
 
-It resolves the labelled service CLIs, lists the binaries in your user bin
-directories and your Homebrew leaf formulae, also captures the full raw PATH and
-package-manager scan (for `inventory.json`), then writes `inventory.md` and
-`inventory.json` and prints a short summary. It never installs anything — it only
-reads the machine. To read a version it probes `--version`, then `version`, then
-`-v`, takes the first real version line, and rejects error/usage output; closing
-stdin so a tool cannot hang the scan. Homebrew leaf versions come from
-`brew list --versions`, so those are not probed. Re-run it whenever you install
-or remove tools and want the inventory current.
-
-## Expected tools
-
-Separately, the script checks a small set of commonly needed tools (for example
-`git`, `python3`, `uv`, `gh`, `rg`, `jq`) and reports any that are missing,
-exposed as the `expected` block in both output files. To change that set, edit
-the `EXPECTED` tuple at the top of `scripts/scan_tools.py`.
+The script is read-only and stdlib-only; it never installs anything. It probes
+`--version`, `version`, and `-v` with stdin closed (rejecting error/usage lines),
+and reads Homebrew leaf versions from `brew list --versions`. Re-run after
+installing or removing tools.
 
 ## Machine-local boundary
 
-The canonical skill defines *how* to scan and *what* to highlight. Everything
-machine-specific — the resolved tool paths, versions, hostnames, and the full
-inventory — stays at the data root and is never committed. So the same skill on
-a different machine produces a different inventory: the same scan method, that
-computer's answers. See [the inventory schema](references/inventory-schema.md)
-for the output format and this boundary in detail.
+Only the scan method and optional labels belong in this skill. Resolved paths,
+versions, hostnames, and package lists stay at the machine-local data root. See
+[references/inventory-schema.md](references/inventory-schema.md) for the schema
+and boundary details.

@@ -131,14 +131,14 @@ mod cli_connect {
     }
 
     #[test]
-    fn multi_host_write_needs_yes() {
-        let env = Env::new();
-        env.cmd()
-            .arg("sync")
-            .assert()
-            .code(2)
-            .stderr(contains("writes to multiple hosts"));
-        assert!(!env.host("claude").join("alpha").exists());
+    fn multi_host_sync_accepts_both_bare_sync_and_legacy_yes() {
+        for args in [&["sync"][..], &["sync", "--yes"]] {
+            let env = Env::new();
+            env.cmd().args(args).assert().success().stderr("");
+            for host in ["claude", "codex", "agy"] {
+                assert!(env.host(host).join("alpha/SKILL.md").is_file());
+            }
+        }
     }
 
     #[test]
@@ -325,7 +325,7 @@ mod cli_connect {
             .assert()
             .success()
             .stdout(
-                contains("would run: my-skills sync --yes --dry-run")
+                contains("would run: my-skills sync --dry-run")
                     .and(contains("  git hooks: skipped (not a Git repository)"))
                     .and(contains("then: my-skills hooks install").not()),
             );
@@ -620,9 +620,7 @@ mod cli_connect {
             .args(["bootstrap", "--dry-run", "--mode", "copy"])
             .assert()
             .success()
-            .stdout(contains(
-                "would run: my-skills sync --mode copy --yes --dry-run",
-            ));
+            .stdout(contains("would run: my-skills sync --mode copy --dry-run"));
     }
 
     #[test]
@@ -2468,7 +2466,7 @@ mod w16_apply_json {
     }
 
     #[test]
-    fn validation_and_confirmation_blocks_return_the_batch_document() {
+    fn validation_blocks_return_the_batch_document_and_valid_sync_applies() {
         let fixture = registry();
         fs::remove_file(fixture.canonical("alpha").join("SKILL.md")).unwrap();
         let invalid = result(&fixture, &["sync", "alpha", "beta", "--yes"], 1);
@@ -2491,14 +2489,15 @@ mod w16_apply_json {
             "A fixture skill.",
             "Test body.",
         );
-        let needs_yes = result(&fixture, &["sync", "alpha"], 2);
-        assert_eq!(needs_yes["applied"], false);
-        assert_eq!(needs_yes["blocked"], false);
-        assert_eq!(needs_yes["applicable"], false);
-        assert_eq!(needs_yes["block_reasons"][0]["kind"], "needs_yes");
-        assert_summary(&needs_yes, [0, 0, 0, 0, 2, 0]);
-        assert!(!fixture.root.join("hosts").exists());
-        assert!(!fixture.state().exists());
+        let applied = result(&fixture, &["sync", "alpha"], 0);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["blocked"], false);
+        assert_eq!(applied["applicable"], true);
+        assert_eq!(applied["block_reasons"], serde_json::json!([]));
+        assert_summary(&applied, [2, 0, 0, 0, 0, 0]);
+        assert!(fixture.host("claude").join("alpha/SKILL.md").is_file());
+        assert!(fixture.host("codex").join("alpha/SKILL.md").is_file());
+        assert!(fixture.state().exists());
         assert!(!fixture.root.join("config/my-skills/root").exists());
     }
 
@@ -2523,9 +2522,28 @@ mod w16_apply_json {
         assert_eq!(report["applied"], false);
         assert_eq!(report["blocked"], true);
         assert_eq!(report["block_reasons"][0]["kind"], "inactive_registry");
+        assert_eq!(
+            report["block_reasons"][0]["next_actions"],
+            serde_json::json!([])
+        );
         assert_summary(&report, [0, 0, 0, 0, 2, 0]);
         assert_eq!(fs::read(&cache).unwrap(), before);
         assert!(!fixture.state().exists());
+
+        let dest = fixture.host("claude").join("alpha");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, "Keep this file").unwrap();
+        let forced = fixture
+            .command()
+            .env_remove("MY_SKILLS_ROOT")
+            .args(["sync", "alpha", "--force", "--json"])
+            .assert()
+            .code(2);
+        let report: Value = serde_json::from_slice(&forced.get_output().stdout).unwrap();
+        assert_eq!(report["block_reasons"][0]["kind"], "inactive_registry");
+        assert!(row(&report, "alpha", "claude").get("forced").is_none());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "Keep this file");
+        fs::remove_dir_all(fixture.root.join("hosts")).unwrap();
 
         let manifest = fixture.manifest();
         let contents = fs::read_to_string(&manifest).unwrap().replace(
@@ -2960,6 +2978,11 @@ mod w16_shared_destination {
         assert_eq!(reason["skill"], "alpha");
         assert_eq!(reason["host"], "claude");
         assert!(reason["message"].as_str().unwrap().contains("codex"));
+        assert_eq!(reason["next_actions"][0]["intent"], "inspect_manifest");
+        assert_eq!(
+            reason["next_actions"][0]["command"],
+            "my-skills skills alpha --json"
+        );
 
         fixture
             .command()
@@ -2980,6 +3003,86 @@ mod w16_shared_destination {
         for (_, _, status) in statuses(&fixture) {
             assert_eq!(status, "FRESH");
         }
+    }
+
+    #[test]
+    fn force_cannot_replace_a_shared_entry_for_an_unselected_peer() {
+        for unrecorded_alias in [false, true] {
+            let fixture = shared();
+            if unrecorded_alias {
+                let mut state = State::load(Some(&fixture.state())).unwrap();
+                state.remove("alpha", "claude");
+                state.save().unwrap();
+            }
+            let before = state_bytes(&fixture);
+            let installed = fixture.host("claude").join("alpha/SKILL.md");
+            fs::write(&installed, "Local changes").unwrap();
+
+            let report = crate::common::json_code(
+                fixture
+                    .command()
+                    .args(["sync", "alpha", "--host", "claude", "--force", "--json"]),
+                1,
+            );
+            assert_eq!(report["actions"][0]["action"], "SHARED_DESTINATION");
+            assert!(report["actions"][0].get("forced").is_none());
+            let hints = report["block_reasons"][0]["next_actions"]
+                .as_array()
+                .unwrap();
+            assert_eq!(hints.len(), 1);
+            assert_eq!(hints[0]["command"], "my-skills skills alpha --json");
+            assert_eq!(fs::read_to_string(&installed).unwrap(), "Local changes");
+            assert_eq!(state_bytes(&fixture), before);
+        }
+    }
+
+    #[test]
+    fn both_selected_peers_are_updated_by_one_forced_copy() {
+        let fixture = shared();
+        let installed = fixture.host("claude").join("alpha/SKILL.md");
+        fs::write(&installed, "Local changes").unwrap();
+        let report = crate::common::json(
+            fixture
+                .command()
+                .args(["sync", "alpha", "--force", "--json"]),
+        );
+        for row in report["actions"].as_array().unwrap() {
+            assert_eq!(row["result"], "updated");
+            assert_eq!(row["forced"], true);
+        }
+        assert_eq!(
+            fs::read(installed).unwrap(),
+            fs::read(fixture.canonical("alpha").join("SKILL.md")).unwrap()
+        );
+        assert!(
+            statuses(&fixture)
+                .iter()
+                .all(|(_, _, status)| status == "FRESH")
+        );
+    }
+
+    #[test]
+    fn force_preserves_normal_reconciliation_for_a_clean_unrecorded_alias() {
+        let fixture = shared();
+        let mut state = State::load(Some(&fixture.state())).unwrap();
+        state.remove("alpha", "claude");
+        state.save().unwrap();
+
+        let report = crate::common::json(
+            fixture
+                .command()
+                .args(["sync", "alpha", "--force", "--json"]),
+        );
+        for row in report["actions"].as_array().unwrap() {
+            assert_eq!(row["result"], "updated");
+            assert!(row.get("forced").is_none());
+        }
+        assert_eq!(statuses(&fixture).len(), 2);
+        assert!(
+            statuses(&fixture)
+                .iter()
+                .all(|(_, _, status)| status == "FRESH")
+        );
     }
 
     #[test]
@@ -3046,6 +3149,29 @@ mod w16_shared_destination {
         let state_before = State::load(Some(&fixture.state())).unwrap();
         let installed_alpha = fixture.host("claude").join("alpha/SKILL.md");
         let alpha_before = fs::read(&installed_alpha).unwrap();
+
+        let forced = crate::common::json_code(
+            fixture
+                .command()
+                .args(["sync", "alpha", "--force", "--json"]),
+            1,
+        );
+        assert_eq!(forced["summary"]["blocked"], 2);
+        assert!(
+            forced["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("forced").is_none())
+        );
+        assert!(
+            forced["block_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|reason| reason["next_actions"][0]["intent"] == "inspect_manifest")
+        );
+        assert_eq!(State::load(Some(&fixture.state())).unwrap(), state_before);
 
         fixture
             .command()
@@ -3579,28 +3705,26 @@ group = "other"
     }
 
     #[test]
-    fn builtin_seed_multi_host_sync_requires_yes() {
-        let fixture = batch();
-        fs::write(
-            fixture.manifest(),
-            "schema_version = 1\n[defaults]\ninstall_mode = 'copy'\n\
-         [skills.alpha]\nenabled = true\nsource_type = 'builtin-seed'\ngroup = 'batch'\n",
-        )
-        .unwrap();
-
+    fn builtin_seed_multi_host_sync_accepts_each_selection_without_yes() {
         for selection in [&[][..], &["alpha"][..], &["--group", "batch"]] {
+            let fixture = batch();
+            fs::write(
+                fixture.manifest(),
+                "schema_version = 1\n[defaults]\ninstall_mode = 'copy'\n\
+         [skills.alpha]\nenabled = true\nsource_type = 'builtin-seed'\ngroup = 'batch'\n",
+            )
+            .unwrap();
             fixture
                 .command()
                 .arg("sync")
                 .args(selection)
                 .assert()
-                .code(2)
-                .stderr(contains("writes to multiple hosts"));
+                .success()
+                .stderr("");
+            let state = State::load(Some(&fixture.state())).unwrap();
+            assert!(state.get("alpha", "claude").is_some());
+            assert!(state.get("alpha", "codex").is_some());
         }
-        fixture.command().args(["sync", "--yes"]).assert().success();
-        let state = State::load(Some(&fixture.state())).unwrap();
-        assert!(state.get("alpha", "claude").is_some());
-        assert!(state.get("alpha", "codex").is_some());
     }
 
     #[test]
@@ -3663,7 +3787,7 @@ group = "other"
     }
 
     #[test]
-    fn batch_disable_and_sync_prunes_selected_skills_and_requires_yes() {
+    fn batch_disable_and_sync_prunes_selected_skills_without_yes() {
         let fixture = batch();
         fixture
             .command()
@@ -3684,16 +3808,10 @@ group = "other"
             .stdout(contains("alpha -> claude"))
             .stdout(contains("alpha -> codex"))
             .stdout(contains("beta -> codex"));
-        fixture
-            .command()
-            .args(["sync", "alpha", "beta"])
-            .assert()
-            .code(2)
-            .stderr(contains("writes to multiple hosts"));
         assert_eq!(fs::read(fixture.state()).unwrap(), before);
         fixture
             .command()
-            .args(["sync", "alpha", "--group", "batch", "--yes"])
+            .args(["sync", "alpha", "--group", "batch"])
             .assert()
             .success();
         let state = State::load(Some(&fixture.state())).unwrap();
@@ -3904,8 +4022,7 @@ group = "other"
     }
 
     #[test]
-    fn missing_multi_host_confirmation_leaves_the_root_cache_absent() {
-        let mut cached = Vec::new();
+    fn multi_host_sync_from_cwd_caches_the_root_only_when_applied() {
         for (args, disable_after_install) in [
             (&["sync", "--group", "batch"][..], false),
             (&["sync", "alpha", "--mode", "link"][..], false),
@@ -3927,15 +4044,17 @@ group = "other"
             let state = fs::read(fixture.state()).ok();
             from_cwd(&fixture)
                 .args(args)
+                .arg("--dry-run")
                 .assert()
-                .code(2)
-                .stderr(contains("writes to multiple hosts"));
+                .success();
             assert_eq!(fs::read(fixture.state()).ok(), state);
-            if fixture.root_cache().exists() {
-                cached.push(args[0]);
-            }
+            assert!(!fixture.root_cache().exists());
+
+            from_cwd(&fixture).args(args).assert().success();
+            assert_ne!(fs::read(fixture.state()).ok(), state);
+            let contents = fs::read_to_string(fixture.root_cache()).unwrap();
+            assert_eq!(Path::new(contents.trim()), fixture.registry);
         }
-        assert!(cached.is_empty(), "commands that cached a root: {cached:?}");
     }
 
     #[test]
@@ -4562,7 +4681,13 @@ mod agent_ux_p1_b {
             json!({"link": 0, "copy": 1, "fallback": 0})
         );
 
-        for key in ["registry_git", "hooks", "hooks_error", "full_validation"] {
+        for key in [
+            "registry_git",
+            "hooks",
+            "hooks_error",
+            "seeds",
+            "full_validation",
+        ] {
             assert_eq!(report.get(key), Some(&Value::Null), "{key}");
         }
         assert_eq!(report["update"], "not_checked");
@@ -5268,6 +5393,20 @@ mod agent_ux_root_state {
 
         let b_manifest = fs::read(b.join("my-skills.toml")).unwrap();
         let b_skill = fs::read(b.join("skills/alpha/SKILL.md")).unwrap();
+        let forced = json_code(
+            with_root(&fixture, &b).args(["sync", "alpha", "--force", "--json"]),
+            1,
+        );
+        assert_eq!(forced["block_reasons"][0]["kind"], "block_foreign");
+        let hints = forced["block_reasons"][0]["next_actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["intent"], "inspect_owner");
+        assert_eq!(hints[0]["command"], "my-skills doctor --quick");
+        assert!(forced["actions"][0].get("forced").is_none());
+        assert_eq!(fs::read(&installed).unwrap(), before_install);
+        assert_eq!(fs::read(fixture.state()).unwrap(), before_state);
         for args in [
             &["sync", "--yes"][..],
             &["sync", "--mode", "link", "--yes"],
@@ -5560,5 +5699,391 @@ mod agent_ux_root_state {
             wrote_cache.is_empty(),
             "created the config directory: {wrote_cache:?}"
         );
+    }
+}
+
+mod force_sync {
+    use std::fs;
+
+    use my_skills::drive::link::{self, EntryKind};
+    use my_skills::drive::state::State;
+    use predicates::str::contains;
+    use serde_json::{Value, json};
+
+    use crate::common::{Fixture, json_code, link_dir, skill};
+
+    fn registry(mode: &str) -> Fixture {
+        let fixture = Fixture::repo();
+        fixture.write_targets(
+            &[("claude", true), ("codex", false), ("agy", false)],
+            &format!("[defaults]\ninstall_mode = '{mode}'\n[skills.alpha]\n"),
+        );
+        skill(
+            &fixture.registry.join("skills"),
+            "alpha",
+            "A test skill.",
+            "Canonical content.",
+        );
+        fixture
+    }
+
+    fn sync(fixture: &Fixture, args: &[&str], code: i32) -> Value {
+        json_code(
+            fixture
+                .command()
+                .args(["sync", "alpha", "--json"])
+                .args(args),
+            code,
+        )
+    }
+
+    fn intents(report: &Value, kind: &str) -> Vec<String> {
+        report["block_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} in {report}"))["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hint| {
+                assert!(!hint["command"].as_str().unwrap().is_empty());
+                assert!(!hint["summary"].as_str().unwrap().is_empty());
+                hint["intent"].as_str().unwrap().into()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn force_guards_report_usage_before_loading_a_registry() {
+        let fixture = Fixture::new();
+        for (args, message) in [
+            (
+                &[][..],
+                "sync --force requires one or more explicit skill names",
+            ),
+            (
+                &["alpha", "--group", "batch"],
+                "sync --force cannot be combined with --group; name the specific skill(s)",
+            ),
+            (
+                &["alpha", "--check"],
+                "sync --force cannot be combined with --check",
+            ),
+        ] {
+            let report = json_code(
+                fixture
+                    .command()
+                    .args(["sync", "--force", "--json"])
+                    .args(args),
+                2,
+            );
+            assert_eq!(report["error"]["code"], "usage");
+            assert_eq!(report["error"]["message"], message);
+        }
+        assert!(!fixture.state().exists());
+        assert!(!fixture.root_cache().exists());
+    }
+
+    #[test]
+    fn drifted_and_conflicted_copies_offer_ordered_hints_and_can_be_overwritten() {
+        for canonical_changed in [false, true] {
+            let fixture = registry("copy");
+            sync(&fixture, &[], 0);
+            let source = fixture.canonical("alpha").join("SKILL.md");
+            let installed = fixture.host("claude").join("alpha/SKILL.md");
+            fs::write(&installed, "Local changes").unwrap();
+            let kind = if canonical_changed {
+                fs::write(source.with_file_name("reference.md"), "Canonical changes").unwrap();
+                "conflict"
+            } else {
+                "block_drift"
+            };
+            let blocked = sync(&fixture, &[], 1);
+            assert_eq!(
+                intents(&blocked, kind),
+                ["inspect_diff", "overwrite_host", "adopt_host"]
+            );
+            assert_eq!(
+                blocked["block_reasons"][0]["next_actions"][0]["command"],
+                "my-skills diff alpha --host claude --patch"
+            );
+            assert_eq!(
+                blocked["block_reasons"][0]["next_actions"][1]["command"],
+                "my-skills sync alpha --host claude --force"
+            );
+            assert_eq!(
+                blocked["block_reasons"][0]["next_actions"][2]["command"],
+                "my-skills import --from claude alpha --force"
+            );
+            assert!(blocked["actions"][0].get("forced").is_none());
+            fixture
+                .command()
+                .args(["sync", "alpha", "--dry-run"])
+                .assert()
+                .success()
+                .stdout(contains("BLOCKED: alpha -> claude"))
+                .stdout(contains(
+                    "    hint: my-skills diff alpha --host claude --patch  # ",
+                ));
+            fixture
+                .command()
+                .args(["sync", "alpha"])
+                .assert()
+                .code(1)
+                .stdout(contains(
+                    "    hint: my-skills sync alpha --host claude --force  # ",
+                ));
+            fixture
+                .command()
+                .args(["sync", "alpha", "--dry-run", "--force"])
+                .assert()
+                .success()
+                .stdout(contains(" [FORCE]"));
+            let preview = sync(&fixture, &["--dry-run", "--force"], 0);
+            assert_eq!(preview["applicable"], true);
+            assert_eq!(preview["actions"][0]["action"], "UPDATE");
+            assert_eq!(preview["actions"][0]["forced"], true);
+            assert_eq!(fs::read_to_string(&installed).unwrap(), "Local changes");
+
+            let applied = sync(&fixture, &["--force"], 0);
+            assert_eq!(applied["actions"][0]["result"], "updated");
+            assert_eq!(applied["actions"][0]["forced"], true);
+            assert_eq!(fs::read(&installed).unwrap(), fs::read(&source).unwrap());
+            assert_eq!(
+                installed.with_file_name("reference.md").exists(),
+                canonical_changed
+            );
+            assert_eq!(sync(&fixture, &[], 0)["actions"][0]["action"], "NOOP");
+        }
+    }
+
+    #[test]
+    fn unmanaged_directories_files_and_links_can_be_replaced_without_touching_link_targets() {
+        for kind in ["dir", "file", "link"] {
+            let fixture = registry("copy");
+            let dest = fixture.host("claude").join("alpha");
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            let external = fixture.root.join("outside");
+            let sentinel = external.join("sentinel");
+            fs::write(&sentinel, "Keep this file").unwrap();
+            match kind {
+                "dir" => {
+                    fs::create_dir(&dest).unwrap();
+                    fs::write(dest.join("local.md"), "Local content").unwrap();
+                }
+                "file" => fs::write(&dest, "A local file").unwrap(),
+                "link" => link_dir(&external, &dest),
+                _ => unreachable!(),
+            };
+
+            let blocked = sync(&fixture, &["--dry-run"], 0);
+            let hints = intents(&blocked, "block_conflict");
+            if kind == "dir" {
+                assert_eq!(hints, ["overwrite_host", "adopt_host"]);
+            } else {
+                assert_eq!(hints, ["overwrite_host"]);
+            }
+            assert!(!fixture.state().exists());
+
+            let applied = sync(&fixture, &["--force"], 0);
+            assert_eq!(applied["actions"][0]["action"], "CREATE");
+            assert_eq!(applied["actions"][0]["forced"], true);
+            assert_eq!(applied["cleanup_warnings"], json!([]));
+            assert_eq!(link::entry_kind(&dest).unwrap(), EntryKind::Dir);
+            assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+            assert!(dest.join("SKILL.md").is_file());
+            assert!(!dest.join("local.md").exists());
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "Keep this file");
+        }
+    }
+
+    #[test]
+    fn forced_create_restores_the_original_file_if_state_cannot_be_saved() {
+        let fixture = registry("copy");
+        let dest = fixture.host("claude").join("alpha");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, "Keep on failure").unwrap();
+        let state = fixture.state();
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let blocker = state.with_file_name("state.json.tmp");
+        fs::write(&blocker, "busy").unwrap();
+
+        let failed = sync(&fixture, &["--force"], 1);
+        assert_eq!(failed["actions"][0]["result"], "failed");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "Keep on failure");
+        assert!(!state.exists());
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+
+        fs::remove_file(blocker).unwrap();
+        assert_eq!(
+            sync(&fixture, &["--force"], 0)["actions"][0]["result"],
+            "created"
+        );
+        assert!(dest.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn forced_conversion_can_replace_a_copy_that_drifted_into_a_regular_file() {
+        let fixture = registry("copy");
+        sync(&fixture, &[], 0);
+        let dest = fixture.host("claude").join("alpha");
+        fs::remove_dir_all(&dest).unwrap();
+        fs::write(&dest, "Local file").unwrap();
+
+        let applied = sync(&fixture, &["--mode", "link", "--force"], 0);
+        assert_eq!(applied["actions"][0]["action"], "CONVERT");
+        assert_eq!(applied["actions"][0]["forced"], true);
+        assert_eq!(applied["cleanup_warnings"], json!([]));
+        assert!(link::is_managed_link(&dest, &fixture.canonical("alpha")));
+    }
+
+    #[test]
+    fn drifted_links_are_replaced_as_links_and_offer_adoption_for_real_directories_only() {
+        for real_directory in [false, true] {
+            let fixture = registry("link");
+            sync(&fixture, &[], 0);
+            let dest = fixture.host("claude").join("alpha");
+            link::remove_link(&dest).unwrap();
+            let external = fixture.root.join("outside");
+            let sentinel = external.join("sentinel");
+            fs::write(&sentinel, "Keep this file").unwrap();
+            if real_directory {
+                fs::create_dir(&dest).unwrap();
+            } else {
+                link_dir(&external, &dest);
+            }
+
+            let blocked = sync(&fixture, &[], 1);
+            let hints = intents(&blocked, "block_drift");
+            if real_directory {
+                assert_eq!(hints, ["inspect_diff", "overwrite_host", "adopt_host"]);
+            } else {
+                assert_eq!(hints, ["inspect_diff", "overwrite_host"]);
+            }
+            let applied = sync(&fixture, &["--force"], 0);
+            assert_eq!(applied["actions"][0]["action"], "CREATE");
+            assert_eq!(applied["actions"][0]["forced"], true);
+            assert!(link::is_managed_link(&dest, &fixture.canonical("alpha")));
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "Keep this file");
+        }
+    }
+
+    #[test]
+    fn drifted_prune_removes_a_file_or_link_even_after_the_canonical_skill_is_gone() {
+        for use_link in [false, true] {
+            let fixture = registry("copy");
+            sync(&fixture, &[], 0);
+            let dest = fixture.host("claude").join("alpha");
+            fs::remove_dir_all(&dest).unwrap();
+            let external = fixture.root.join("outside");
+            let sentinel = external.join("sentinel");
+            fs::write(&sentinel, "Keep this file").unwrap();
+            if use_link {
+                link_dir(&external, &dest);
+            } else {
+                fs::write(&dest, "Local replacement").unwrap();
+            }
+            fixture
+                .command()
+                .args(["disable", "alpha"])
+                .assert()
+                .success();
+            fs::remove_dir_all(fixture.canonical("alpha")).unwrap();
+
+            let blocked = sync(&fixture, &[], 1);
+            assert_eq!(
+                intents(&blocked, "block_drift"),
+                ["inspect_diff", "force_prune"]
+            );
+            assert_eq!(
+                sync(&fixture, &["--force", "--no-prune"], 0)["actions"],
+                json!([])
+            );
+            assert_ne!(link::entry_kind(&dest).unwrap(), EntryKind::Missing);
+            let applied = sync(&fixture, &["--force"], 0);
+            assert_eq!(applied["actions"][0]["action"], "REMOVE");
+            assert_eq!(applied["actions"][0]["forced"], true);
+            assert_eq!(applied["cleanup_warnings"], json!([]));
+            assert_eq!(link::entry_kind(&dest).unwrap(), EntryKind::Missing);
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "Keep this file");
+            assert!(
+                State::load(Some(&fixture.state()))
+                    .unwrap()
+                    .get("alpha", "claude")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_canonical_and_broken_links_remain_blocked() {
+        for mode in ["copy", "link"] {
+            let fixture = registry(mode);
+            sync(&fixture, &[], 0);
+            let dest = fixture.host("claude").join("alpha");
+            if mode == "copy" {
+                fs::write(dest.join("SKILL.md"), "Local changes").unwrap();
+            }
+            let before = fs::read(fixture.state()).unwrap();
+            fs::remove_dir_all(fixture.canonical("alpha")).unwrap();
+
+            let blocked = sync(&fixture, &["--force"], 1);
+            let kind = if mode == "copy" {
+                "conflict"
+            } else {
+                "block_drift"
+            };
+            assert!(intents(&blocked, kind).is_empty());
+            assert!(blocked["actions"][0].get("forced").is_none());
+            assert_eq!(fs::read(fixture.state()).unwrap(), before);
+            if mode == "copy" {
+                assert_eq!(
+                    fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+                    "Local changes"
+                );
+            } else {
+                assert!(matches!(
+                    link::entry_kind(&dest).unwrap(),
+                    EntryKind::Link(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn symlinked_host_directory_into_the_registry_blocks_both_wanted_and_prune() {
+        let fixture = registry("copy");
+        sync(&fixture, &[], 0);
+        let source = fixture.canonical("alpha").join("SKILL.md");
+        let before_skill = fs::read(&source).unwrap();
+        let before_state = fs::read(fixture.state()).unwrap();
+        let host = fixture.host("claude");
+        fs::remove_dir_all(&host).unwrap();
+        link_dir(source.parent().unwrap().parent().unwrap(), &host);
+
+        for enabled in [true, false] {
+            if !enabled {
+                fixture
+                    .command()
+                    .args(["disable", "alpha"])
+                    .assert()
+                    .success();
+            }
+            for args in [&[][..], &["--force"]] {
+                let blocked = sync(&fixture, args, 1);
+                assert!(intents(&blocked, "block_conflict").is_empty());
+                assert!(blocked["actions"][0].get("forced").is_none());
+                assert!(
+                    blocked["block_reasons"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("overlaps the canonical")
+                );
+                assert_eq!(fs::read(&source).unwrap(), before_skill);
+                assert_eq!(fs::read(fixture.state()).unwrap(), before_state);
+            }
+        }
     }
 }

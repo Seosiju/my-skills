@@ -1,21 +1,64 @@
 //! Environment, registry, and connection diagnostics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
 
 use crate::cli::DoctorArgs;
-use crate::drive::link::{self, Created, LinkKind};
-use crate::drive::state::{self, InstallRecord, State};
+use crate::commands::config_error;
+use crate::drive::hash;
+use crate::drive::link::{self, Created, EntryKind, LinkKind};
+use crate::drive::state::{self, InstallRecord, StaleCandidate, StaleReason, State, StateLock};
 use crate::git::hooks::{self, Git, HookStatus};
 use crate::registry::catalog::{self, CatalogCost};
-use crate::registry::manifest::{self, InstallMode, Manifest};
+use crate::registry::manifest::{self, CliOverrides, InstallMode, Manifest, Skill};
 use crate::registry::root::{self, RootSource};
-use crate::{check::validate, drive::hosts, drive::plan, platform::paths, update};
+use crate::registry::seeds;
+use crate::{Error, check::validate, drive::hosts, drive::plan, platform::paths, update};
+
+#[derive(Serialize)]
+struct PruneStaleReport {
+    state_path: String,
+    dry_run: bool,
+    pruned: Vec<PrunedRecord>,
+    kept: usize,
+    leftover_paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PrunedRecord {
+    skill: String,
+    host: String,
+    mode: InstallMode,
+    source: String,
+    destination: String,
+    reason: StaleReason,
+    destination_exists: bool,
+}
+
+impl From<StaleCandidate> for PrunedRecord {
+    fn from(candidate: StaleCandidate) -> Self {
+        let StaleCandidate {
+            record,
+            reason,
+            destination_exists,
+        } = candidate;
+        Self {
+            skill: record.skill,
+            host: record.host,
+            mode: record.mode,
+            source: paths::display_path(Path::new(&record.source)),
+            destination: paths::display_path(Path::new(&record.destination)),
+            reason,
+            destination_exists,
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct Report {
@@ -34,6 +77,7 @@ struct Report {
     hooks: Option<HookStatus>,
     hooks_error: Option<String>,
     connections: Connections,
+    seeds: Option<Vec<SeedStatus>>,
     full_validation: Option<FullValidation>,
     #[serde(skip)]
     ignored_legacy_audit: bool,
@@ -148,8 +192,26 @@ impl ConnectionCounts {
     }
 }
 
-fn is_known_host(name: &str) -> bool {
-    hosts::ALL.iter().any(|host| host.name == name)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SeedFreshness {
+    Current,
+    Outdated,
+    Customized,
+    Missing,
+    Error,
+}
+
+#[derive(Debug, Serialize)]
+struct SeedStatus {
+    skill: String,
+    status: SeedFreshness,
+    installed_revision: Option<String>,
+    bundled_revision: &'static str,
+    installed_hash: Option<String>,
+    bundled_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -165,6 +227,12 @@ struct SkillFailure {
 }
 
 pub fn run(args: &DoctorArgs) -> ExitCode {
+    if args.dry_run && !args.prune_stale {
+        return config_error("doctor --dry-run requires --prune-stale");
+    }
+    if args.prune_stale {
+        return run_prune_stale(args);
+    }
     let report = Report::collect(args);
     if args.json {
         println!(
@@ -178,6 +246,123 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_prune_stale(args: &DoctorArgs) -> ExitCode {
+    let active_manifest = match root::resolve_root(None, false) {
+        Ok(resolution) => match manifest::load_manifest(&resolution.root, &CliOverrides::default())
+        {
+            Ok(manifest) => Some(manifest),
+            Err(err) => return config_error(err),
+        },
+        Err(err) if root::is_unconfigured(&err) => None,
+        Err(err) => return config_error(err),
+    };
+    let report = match PruneStaleReport::collect(args.dry_run, active_manifest.as_ref()) {
+        Ok(report) => report,
+        Err(err) => return config_error(err),
+    };
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("stale prune report is serializable")
+        );
+    } else {
+        report.print();
+    }
+    ExitCode::SUCCESS
+}
+
+impl PruneStaleReport {
+    fn collect(dry_run: bool, active_manifest: Option<&Manifest>) -> crate::Result<Self> {
+        let state_path = state::default_state_path();
+        let mut report = Self {
+            state_path: paths::display_path(&state_path),
+            dry_run,
+            pruned: Vec::new(),
+            kept: 0,
+            leftover_paths: Vec::new(),
+        };
+        match fs::metadata(&state_path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(report),
+            Err(err) => return Err(Error::io(&state_path, err)),
+        }
+
+        let _lock = (!dry_run)
+            .then(|| StateLock::acquire(&state_path))
+            .transpose()?;
+        let mut state = State::load(None)?;
+        report.pruned = state
+            .records()
+            .filter_map(|record| {
+                let reason = state::classify_stale(record, active_manifest)?;
+                let destination = Path::new(&record.destination);
+                let destination_exists =
+                    matches!(link::entry_kind(destination), Ok(kind) if kind != EntryKind::Missing);
+                Some(StaleCandidate {
+                    record: record.clone(),
+                    reason,
+                    destination_exists,
+                })
+            })
+            .map(PrunedRecord::from)
+            .collect();
+        report.kept = state.records().count() - report.pruned.len();
+        report.leftover_paths = report
+            .pruned
+            .iter()
+            .filter(|record| record.destination_exists)
+            .map(|record| record.destination.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        if !dry_run && !report.pruned.is_empty() {
+            for record in &report.pruned {
+                state.remove(&record.skill, &record.host);
+            }
+            state.save()?;
+        }
+        Ok(report)
+    }
+
+    fn print(&self) {
+        let heading = match (self.dry_run, self.pruned.is_empty()) {
+            (true, true) => "Dry run — no stale records found in",
+            (false, true) => "No stale records found in",
+            (true, false) => "Dry run — would prune",
+            (false, false) => "Pruned",
+        };
+        if self.pruned.is_empty() {
+            println!("{heading} {} (kept {}).", self.state_path, self.kept);
+            return;
+        }
+
+        println!(
+            "{heading} {} stale record(s) from {} (kept {}):",
+            self.pruned.len(),
+            self.state_path,
+            self.kept,
+        );
+        for record in &self.pruned {
+            let reason = match record.reason {
+                StaleReason::UnsupportedHost => "unsupported_host",
+                StaleReason::MissingRegistry => "missing_registry",
+                StaleReason::MissingSourceAndDestination => "missing_source_and_destination",
+            };
+            println!("  - {} / {} ({reason})", record.host, record.skill);
+        }
+        if !self.leftover_paths.is_empty() {
+            println!("Leftover host entries on disk (not deleted by --prune-stale):");
+            for path in &self.leftover_paths {
+                println!("  {path}");
+            }
+        }
+        if self.dry_run {
+            println!("Nothing written. Re-run without --dry-run to apply.");
+        }
     }
 }
 
@@ -242,6 +427,19 @@ impl Report {
             hooks: hook_status,
             hooks_error,
             connections,
+            seeds: manifest.as_ref().filter(|_| !args.quick).map(|manifest| {
+                manifest
+                    .skills
+                    .values()
+                    .filter(|skill| {
+                        skill.source_type.is_empty() || skill.source_type == "builtin-seed"
+                    })
+                    .filter_map(|skill| {
+                        let bundled_hash = seeds::embedded_seed_hash(&skill.name)?;
+                        Some(SeedStatus::collect(manifest, skill, bundled_hash))
+                    })
+                    .collect()
+            }),
             ignored_legacy_audit: manifest.as_ref().is_some_and(|m| m.ignored_legacy_audit),
             full_validation: manifest
                 .as_ref()
@@ -339,6 +537,12 @@ impl Report {
             println!("  not checked");
         }
         self.connections.print();
+        if let Some(seeds) = self.seeds.as_ref().filter(|seeds| !seeds.is_empty()) {
+            println!("\nSeeds:");
+            for seed in seeds {
+                seed.print();
+            }
+        }
         if let Some(validation) = &self.full_validation {
             validation.print();
         } else {
@@ -789,7 +993,7 @@ impl Connections {
                 Some(root) => {
                     let mut other = ConnectionCounts::default();
                     for record in state.records() {
-                        if record.belongs_to(root) && is_known_host(&record.host) {
+                        if record.belongs_to(root) && hosts::is_known_host(&record.host) {
                             report.counts.count(record);
                             by_host
                                 .entry(record.host.clone())
@@ -860,6 +1064,82 @@ impl Connections {
             );
         }
         print_warnings(&self.warnings);
+    }
+}
+
+impl SeedStatus {
+    fn collect(manifest: &Manifest, skill: &Skill, bundled_hash: String) -> Self {
+        let installed_revision =
+            (!skill.source_revision.is_empty()).then(|| skill.source_revision.clone());
+        let bundled_revision = seeds::bundled_revision();
+        let mut report = Self {
+            skill: skill.name.clone(),
+            status: SeedFreshness::Missing,
+            installed_revision,
+            bundled_revision,
+            installed_hash: None,
+            bundled_hash,
+            error: None,
+        };
+        let skill_dir = manifest.skill_dir(&skill.name);
+        let resolved = match link::entry_kind(&skill_dir) {
+            Ok(EntryKind::Missing | EntryKind::File) => return report,
+            Ok(EntryKind::Dir) => skill_dir,
+            Ok(EntryKind::Link(_)) => match fs::canonicalize(&skill_dir) {
+                Ok(resolved) if resolved.is_dir() => resolved,
+                _ => return report,
+            },
+            Err(err) => return report.with_error(&err),
+        };
+        let raw_hash = match hash::hash_directory(&resolved) {
+            Ok(raw_hash) => raw_hash,
+            Err(err) => return report.with_error(&err),
+        };
+        if raw_hash == report.bundled_hash {
+            report.status = SeedFreshness::Current;
+            report.installed_hash = Some(raw_hash);
+            return report;
+        }
+        let lf_match = hash::hash_directory_lf(&resolved)
+            .ok()
+            .filter(|lf_hash| *lf_hash == report.bundled_hash);
+        if let Some(lf_hash) = lf_match {
+            report.status = SeedFreshness::Current;
+            report.installed_hash = Some(lf_hash);
+            return report;
+        }
+        report.status = if report.installed_revision.as_deref() == Some(bundled_revision) {
+            SeedFreshness::Customized
+        } else {
+            SeedFreshness::Outdated
+        };
+        report.installed_hash = Some(raw_hash);
+        report
+    }
+
+    fn with_error(mut self, err: &crate::Error) -> Self {
+        self.status = SeedFreshness::Error;
+        self.error = Some(display_error(err));
+        self
+    }
+
+    fn print(&self) {
+        let bundled = self.bundled_revision;
+        let status = match self.status {
+            SeedFreshness::Current => format!("current ({bundled})"),
+            SeedFreshness::Outdated => match &self.installed_revision {
+                Some(rev) => {
+                    format!("outdated (installed at {rev}; differs from bundled {bundled})")
+                }
+                None => format!("outdated (differs from bundled {bundled})"),
+            },
+            SeedFreshness::Customized => format!("customized ({bundled}; edited locally)"),
+            SeedFreshness::Missing => "missing (expected directory under skills/)".into(),
+            SeedFreshness::Error => {
+                format!("error ({})", self.error.as_deref().unwrap_or_default())
+            }
+        };
+        println!("  {:13}  {status}", self.skill);
     }
 }
 

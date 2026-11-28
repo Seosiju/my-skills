@@ -2,6 +2,48 @@
 
 mod common;
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::Fixture;
+use my_skills::platform::paths;
+use serde_json::{Value, json};
+
+fn record_json(
+    skill_name: &str,
+    host: &str,
+    mode: &str,
+    source: &str,
+    destination: &Path,
+    fallback_reason: Option<&str>,
+) -> Value {
+    let mut obj = json!({
+        "skill": skill_name,
+        "host": host,
+        "mode": mode,
+        "source": source,
+        "destination": paths::display_path(destination),
+        "source_hash": "sha256:00",
+        "installed_hash": "sha256:00",
+        "installed_at": "2026-01-01T00:00:00Z",
+    });
+    if let Some(reason) = fallback_reason {
+        obj["fallback_reason"] = json!(reason);
+    }
+    obj
+}
+
+fn write_state(fixture: &Fixture, installs: Vec<Value>) -> PathBuf {
+    let state_path = fixture.state();
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    fs::write(
+        &state_path,
+        json!({"schema_version": 1, "installs": installs}).to_string(),
+    )
+    .unwrap();
+    state_path
+}
+
 mod doctor_report {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -14,13 +56,222 @@ mod doctor_report {
     use my_skills::drive::state::{InstallRecord, State};
     use my_skills::platform::paths;
     use my_skills::registry::manifest::{CliOverrides, InstallMode, load_manifest};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const REGISTERED: &str = concat!(
         "schema_version = 1\nskills_root = \"skills\"\n",
         "[skills.example]\nenabled = true\nhosts = [\"codex\"]\n",
         "[skills.disabled]\nenabled = false\nhosts = [\"codex\"]\n"
     );
+
+    fn seeded_registry() -> Fixture {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .arg("init-registry")
+            .arg(&fixture.registry)
+            .arg("--no-git")
+            .assert()
+            .success();
+        fixture
+    }
+
+    fn seed_report(fixture: &Fixture) -> Value {
+        stdout_json(
+            &fixture
+                .command()
+                .args(["doctor", "--no-update-check", "--json"])
+                .assert()
+                .success(),
+        )
+    }
+
+    #[test]
+    fn doctor_reports_edited_seeds_by_installed_revision() {
+        let bundled = env!("CARGO_PKG_VERSION");
+        for (revision, status, description) in [
+            (
+                "0.1.0",
+                "outdated",
+                format!("outdated (installed at 0.1.0; differs from bundled {bundled})"),
+            ),
+            (
+                "",
+                "outdated",
+                format!("outdated (differs from bundled {bundled})"),
+            ),
+            (
+                bundled,
+                "customized",
+                format!("customized ({bundled}; edited locally)"),
+            ),
+        ] {
+            let fixture = seeded_registry();
+            fixture.write(
+                "my-skills.toml",
+                &format!(
+                    "{MANIFEST}[skills.my-skills]\nenabled = false\nsource_revision = {revision:?}\n\
+                     [skills.cli-inventory]\nsource_type = 'builtin-seed'\n\
+                     [skills.my-jira]\nsource_type = 'builtin-seed'\n"
+                ),
+            );
+            let canonical = fixture.canonical("my-skills");
+            let bundled_hash = hash_directory(&canonical).unwrap();
+            fixture.write("skills/my-skills/local.md", "Local notes\n");
+            let installed_hash = hash_directory(&canonical).unwrap();
+            assert_ne!(installed_hash, bundled_hash);
+
+            let report = seed_report(&fixture);
+            let rows = report["seeds"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["skill"], "cli-inventory");
+            assert_eq!(rows[0]["status"], "current");
+            assert_eq!(
+                rows[1],
+                json!({
+                    "skill": "my-skills",
+                    "status": status,
+                    "installed_revision": (!revision.is_empty()).then_some(revision),
+                    "bundled_revision": bundled,
+                    "installed_hash": installed_hash,
+                    "bundled_hash": bundled_hash,
+                })
+            );
+            let result = fixture
+                .command()
+                .args(["doctor", "--no-update-check"])
+                .assert()
+                .success();
+            let text = stdout(&result);
+            assert!(text.contains(&format!(
+                "\nSeeds:\n  cli-inventory  current ({bundled})\n  my-skills      {description}\n\nFull validation:"
+            )));
+            assert!(text.find("\nConnections:").unwrap() < text.find("\nSeeds:").unwrap());
+            assert_eq!(hash_directory(&canonical).unwrap(), installed_hash);
+        }
+    }
+
+    #[test]
+    fn doctor_reports_missing_seed_directories_and_ignores_canonical_sources() {
+        let fixture = seeded_registry();
+        fs::remove_dir_all(fixture.canonical("cli-inventory")).unwrap();
+        fs::remove_dir_all(fixture.canonical("my-skills")).unwrap();
+        fixture.write("skills/my-skills", "regular file");
+
+        let report = seed_report(&fixture);
+        let rows = report["seeds"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, name) in rows.iter().zip(["cli-inventory", "my-skills"]) {
+            assert_eq!(row["skill"], name);
+            assert_eq!(row["status"], "missing");
+            assert_eq!(row.get("installed_hash"), Some(&Value::Null));
+            assert!(row.get("error").is_none());
+        }
+        let result = fixture
+            .command()
+            .args(["doctor", "--no-update-check"])
+            .assert()
+            .success();
+        assert!(
+            stdout(&result).contains("  my-skills      missing (expected directory under skills/)")
+        );
+
+        fixture.write(
+            "my-skills.toml",
+            &format!("{MANIFEST}[skills.my-skills]\nsource_type = 'canonical'\n"),
+        );
+        assert_eq!(seed_report(&fixture)["seeds"], json!([]));
+        let result = fixture
+            .command()
+            .args(["doctor", "--no-update-check"])
+            .assert()
+            .success();
+        assert!(!stdout(&result).contains("\nSeeds:"));
+    }
+
+    #[test]
+    fn doctor_seed_hash_accepts_crlf_checkout() {
+        let fixture = seeded_registry();
+        let canonical = fixture.canonical("cli-inventory");
+        let bundled_hash = hash_directory(&canonical).unwrap();
+        let file = canonical.join("SKILL.md");
+        let crlf = fs::read_to_string(&file).unwrap().replace('\n', "\r\n");
+        fs::write(&file, &crlf).unwrap();
+        assert_ne!(hash_directory(&canonical).unwrap(), bundled_hash);
+
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["skill"], "cli-inventory");
+        assert_eq!(row["status"], "current");
+        assert_eq!(row["installed_hash"], bundled_hash);
+        assert_eq!(row["bundled_hash"], bundled_hash);
+        assert_eq!(fs::read(&file).unwrap(), crlf.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_resolves_seed_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = seeded_registry();
+        let canonical = fixture.canonical("cli-inventory");
+        let target = fixture.root.join("linked-seed");
+        fs::rename(&canonical, &target).unwrap();
+        symlink(&target, &canonical).unwrap();
+
+        let report = seed_report(&fixture);
+        assert_eq!(report["seeds"][0]["status"], "current");
+        assert_eq!(
+            report["seeds"][0]["installed_hash"],
+            hash_directory(&target).unwrap()
+        );
+
+        fs::rename(&target, fixture.root.join("moved-seed")).unwrap();
+        let report = seed_report(&fixture);
+        assert_eq!(report["seeds"][0]["status"], "missing");
+        assert_eq!(report["seeds"][0].get("installed_hash"), Some(&Value::Null));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_reports_seed_io_errors_without_failing() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = seeded_registry();
+        let skills = fixture.registry.join("skills");
+        fs::rename(&skills, fixture.root.join("original-skills")).unwrap();
+        symlink("skills", &skills).unwrap();
+
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["status"], "error");
+        assert_eq!(row.get("installed_hash"), Some(&Value::Null));
+        let error = row["error"].as_str().unwrap();
+        assert!(error.starts_with(&paths::display_path(&fixture.canonical("cli-inventory"))));
+        let result = fixture
+            .command()
+            .args(["doctor", "--no-update-check"])
+            .assert()
+            .success();
+        assert!(stdout(&result).contains(&format!("  cli-inventory  error ({error})")));
+    }
+
+    #[test]
+    fn doctor_quick_skips_seed_freshness() {
+        let fixture = seeded_registry();
+        let result = fixture
+            .command()
+            .args(["doctor", "--quick", "--json"])
+            .assert()
+            .success();
+        assert_eq!(stdout_json(&result).get("seeds"), Some(&Value::Null));
+        let result = fixture
+            .command()
+            .args(["doctor", "--quick"])
+            .assert()
+            .success();
+        assert!(!stdout(&result).contains("\nSeeds:"));
+    }
 
     #[test]
     fn test_doctor_reports_registry_source_version_state_and_data() {
@@ -79,6 +330,15 @@ mod doctor_report {
         );
         assert!(text.contains(&expected), "unexpected doctor output: {text}");
         assert!(text.contains("Manifest: not checked"));
+        assert!(!text.contains("\nSeeds:"));
+        let result = fixture
+            .command()
+            .env_remove("MY_SKILLS_ROOT")
+            .current_dir(fixture.root.join("outside"))
+            .args(["doctor", "--no-update-check", "--json"])
+            .assert()
+            .success();
+        assert_eq!(stdout_json(&result).get("seeds"), Some(&Value::Null));
         assert!(!fixture.root.join("config").exists());
     }
 
@@ -762,45 +1022,11 @@ mod v142_doctor {
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
+    use super::{record_json, write_state};
     use crate::common::{Fixture, MANIFEST, skill_md as skill};
     use crate::common::{stdout, stdout_json};
     use my_skills::platform::paths;
     use serde_json::{Value, json};
-
-    fn record_json(
-        skill_name: &str,
-        host: &str,
-        mode: &str,
-        source: &str,
-        destination: &Path,
-        fallback_reason: Option<&str>,
-    ) -> Value {
-        let mut obj = json!({
-            "skill": skill_name,
-            "host": host,
-            "mode": mode,
-            "source": source,
-            "destination": paths::display_path(destination),
-            "source_hash": "sha256:00",
-            "installed_hash": "sha256:00",
-            "installed_at": "2026-01-01T00:00:00Z",
-        });
-        if let Some(reason) = fallback_reason {
-            obj["fallback_reason"] = json!(reason);
-        }
-        obj
-    }
-
-    fn write_state(fixture: &Fixture, installs: Vec<Value>) -> std::path::PathBuf {
-        let state_path = fixture.root.join("state/my-skills/state.json");
-        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
-        fs::write(
-            &state_path,
-            json!({"schema_version": 1, "installs": installs}).to_string(),
-        )
-        .unwrap();
-        state_path
-    }
 
     fn set_past_mtime(path: &Path) -> SystemTime {
         let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1572,5 +1798,527 @@ mod v142_doctor {
             json!({"link": 0, "copy": 0, "fallback": 0})
         );
         assert_eq!(sum_host_connections(&report), (1, 1, 0));
+    }
+}
+
+mod v153_prune_stale {
+    use std::fs::{self, OpenOptions};
+    use std::path::Path;
+
+    use assert_cmd::Command;
+    use fs4::FileExt;
+    use my_skills::drive::state::State;
+    use my_skills::platform::paths;
+    use serde_json::{Value, json};
+
+    use super::{record_json, write_state};
+    use crate::common::{Fixture, MANIFEST, stdout, stdout_json};
+
+    const LEGACY_AUDIT_KEYS: [&str; 4] = [
+        "last_audit_at",
+        "last_audit_result_hash",
+        "audit_profile",
+        "audit_threshold",
+    ];
+
+    fn prune(fixture: &Fixture) -> Command {
+        let mut command = fixture.command();
+        command.args(["doctor", "--prune-stale"]);
+        command
+    }
+
+    fn record(skill: &str, host: &str, source: &Path, destination: &Path) -> Value {
+        let mut record = record_json(
+            skill,
+            host,
+            "link",
+            source.to_str().unwrap(),
+            destination,
+            None,
+        );
+        record["destination"] = json!(destination);
+        record
+    }
+
+    fn add_legacy_audit(record: &mut Value) {
+        for key in LEGACY_AUDIT_KEYS {
+            record[key] = json!("legacy value");
+        }
+    }
+
+    #[test]
+    fn dry_run_without_prune_is_a_usage_error_before_root_or_state_access() {
+        let fixture = Fixture::new();
+        let invalid_root = fixture.root.join("does-not-exist");
+        let result = fixture
+            .command()
+            .arg("--root")
+            .arg(&invalid_root)
+            .args(["doctor", "--dry-run", "--json"])
+            .assert()
+            .code(2);
+        let error = "doctor --dry-run requires --prune-stale";
+        assert_eq!(
+            stdout_json(&result),
+            json!({"error": {"code": "usage", "message": error, "hint": null}})
+        );
+        result.stderr(format!("error: {error}\n"));
+        assert!(!fixture.root.join("state").exists());
+        assert!(!fixture.root_cache().exists());
+    }
+
+    #[test]
+    fn missing_state_skips_lock_and_accepts_update_check_flags() {
+        let fixture = Fixture::new();
+        let state_path = paths::display_path(&fixture.state());
+        for (dry_run, flags, heading) in [
+            (false, &["--quick"][..], "No stale records found in"),
+            (
+                true,
+                &["--dry-run", "--no-update-check"][..],
+                "Dry run — no stale records found in",
+            ),
+        ] {
+            let result = prune(&fixture)
+                .env_remove("MY_SKILLS_ROOT")
+                .args(flags)
+                .arg("--json")
+                .assert()
+                .success()
+                .stderr("");
+            assert_eq!(
+                stdout_json(&result),
+                json!({
+                    "state_path": state_path,
+                    "dry_run": dry_run,
+                    "pruned": [],
+                    "kept": 0,
+                    "leftover_paths": [],
+                })
+            );
+            prune(&fixture)
+                .env_remove("MY_SKILLS_ROOT")
+                .args(flags)
+                .assert()
+                .success()
+                .stdout(format!("{heading} {state_path} (kept 0).\n"))
+                .stderr("");
+            assert!(!fixture.root.join("state").exists());
+            assert!(!fixture.state().with_extension("json.lock").exists());
+            assert!(!fixture.root_cache().exists());
+        }
+    }
+
+    #[test]
+    fn invalid_state_fails_in_preview_and_real_prune() {
+        let fixture = Fixture::isolated();
+        let state_path = write_state(&fixture, vec![]);
+        let invalid = b"{ broken JSON";
+        fs::write(&state_path, invalid).unwrap();
+        for flags in [&["--dry-run", "--json"][..], &["--json"][..]] {
+            let result = prune(&fixture).args(flags).assert().code(2);
+            let payload = stdout_json(&result);
+            assert_eq!(payload["error"]["code"], "config");
+            assert!(
+                payload["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contains invalid JSON")
+            );
+            assert_eq!(fs::read(&state_path).unwrap(), invalid);
+            if flags.contains(&"--dry-run") {
+                assert!(!state_path.with_extension("json.lock").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_active_manifest_refuses_to_prune_before_locking() {
+        let fixture = Fixture::isolated();
+        let state_path = write_state(
+            &fixture,
+            vec![record(
+                "gone",
+                "claude",
+                &fixture.canonical("gone"),
+                &fixture.host("claude").join("gone"),
+            )],
+        );
+        let before = fs::read(&state_path).unwrap();
+        fixture.write("my-skills.toml", "[invalid\n");
+        for flags in [&["--dry-run", "--json"][..], &["--json"][..]] {
+            let result = prune(&fixture).args(flags).assert().code(2);
+            let payload = stdout_json(&result);
+            assert_eq!(payload["error"]["code"], "config");
+            assert!(
+                payload["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("my-skills.toml")
+            );
+            assert_eq!(fs::read(&state_path).unwrap(), before);
+            assert!(!state_path.with_extension("json.lock").exists());
+        }
+    }
+
+    #[test]
+    fn busy_state_blocks_real_prune_but_allows_preview() {
+        let fixture = Fixture::isolated();
+        let state_path = write_state(
+            &fixture,
+            vec![record(
+                "gone",
+                "claude",
+                &fixture.canonical("gone"),
+                &fixture.host("claude").join("gone"),
+            )],
+        );
+        let before = fs::read(&state_path).unwrap();
+        let lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(state_path.with_extension("json.lock"))
+            .unwrap();
+        FileExt::lock(&lock).unwrap();
+
+        let preview = prune(&fixture)
+            .env("MY_SKILLS_STATE_LOCK_TIMEOUT_MS", "0")
+            .args(["--dry-run", "--json"])
+            .assert()
+            .success()
+            .stderr("");
+        assert_eq!(stdout_json(&preview)["pruned"][0]["skill"], "gone");
+
+        let result = prune(&fixture)
+            .env("MY_SKILLS_STATE_LOCK_TIMEOUT_MS", "0")
+            .arg("--json")
+            .assert()
+            .code(2);
+        assert_eq!(stdout_json(&result)["error"]["code"], "state_busy");
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        drop(lock);
+    }
+
+    #[test]
+    fn unsupported_host_is_pruned_from_state_and_its_directory_is_left_intact() {
+        let fixture = Fixture::repo();
+        fixture
+            .write_manifest("[targets.hermes]\nenabled = false\n[skills.retired]\n[skills.live]\n");
+        let source = fixture.canonical("retired");
+        fs::create_dir(&source).unwrap();
+        let destination = fixture.host("hermes").join("retired");
+        fs::create_dir_all(&destination).unwrap();
+        let host_file = destination.join("SKILL.md");
+        fs::write(&host_file, "Host content").unwrap();
+        let mut kept = record(
+            "live",
+            "claude",
+            &fixture.canonical("live"),
+            &fixture.host("claude").join("live"),
+        );
+        add_legacy_audit(&mut kept);
+        let state_path = write_state(
+            &fixture,
+            vec![record("retired", "hermes", &source, &destination), kept],
+        );
+        let before = fs::read(&state_path).unwrap();
+
+        let state_display = paths::display_path(&state_path);
+        let destination_display = paths::display_path(&destination);
+        let preview = prune(&fixture)
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stderr("");
+        assert_eq!(
+            stdout(&preview),
+            format!(
+                "Dry run — would prune 1 stale record(s) from {state_display} (kept 1):\n\
+               \x20 - hermes / retired (unsupported_host)\n\
+               Leftover host entries on disk (not deleted by --prune-stale):\n\
+               \x20 {destination_display}\n\
+               Nothing written. Re-run without --dry-run to apply.\n"
+            )
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        assert!(!state_path.with_extension("json.lock").exists());
+        assert_eq!(fs::read_to_string(&host_file).unwrap(), "Host content");
+
+        let result = prune(&fixture).arg("--json").assert().success().stderr("");
+        assert_eq!(
+            stdout_json(&result),
+            json!({
+                "state_path": state_display,
+                "dry_run": false,
+                "pruned": [{
+                    "skill": "retired", "host": "hermes", "mode": "link",
+                    "source": paths::display_path(&source), "destination": destination_display,
+                    "reason": "unsupported_host", "destination_exists": true,
+                }],
+                "kept": 1,
+                "leftover_paths": [destination_display],
+            })
+        );
+        assert!(source.is_dir());
+        assert_eq!(fs::read_to_string(&host_file).unwrap(), "Host content");
+        let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        assert_eq!(saved["installs"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["installs"][0]["skill"], "live");
+        for key in LEGACY_AUDIT_KEYS {
+            assert!(
+                saved["installs"][0].get(key).is_none(),
+                "saved legacy field {key}"
+            );
+        }
+        assert!(!fixture.root_cache().exists());
+    }
+
+    #[test]
+    fn deleted_registry_records_are_pruned_when_no_registry_is_configured() {
+        let fixture = Fixture::new();
+        let registry = fixture.root.join("deleted-registry");
+        let source = registry.join("skills/gone");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(registry.join("my-skills.toml"), MANIFEST).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+        let state_path = write_state(
+            &fixture,
+            vec![
+                record(
+                    "gone",
+                    "claude",
+                    &source,
+                    &fixture.host("claude").join("gone"),
+                ),
+                record(
+                    "gone",
+                    "hermes",
+                    &source,
+                    &fixture.host("hermes").join("gone"),
+                ),
+            ],
+        );
+
+        let result = prune(&fixture)
+            .env_remove("MY_SKILLS_ROOT")
+            .arg("--json")
+            .assert()
+            .success()
+            .stderr("");
+        let report = stdout_json(&result);
+        let pruned = report["pruned"].as_array().unwrap();
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned[0]["reason"], "missing_registry");
+        assert_eq!(pruned[1]["reason"], "unsupported_host");
+        assert_eq!(report["kept"], 0);
+        assert_eq!(report["leftover_paths"], json!([]));
+        assert_eq!(State::load(Some(&state_path)).unwrap().records().count(), 0);
+    }
+
+    #[test]
+    fn owned_skill_must_be_unregistered_with_both_paths_missing_to_be_pruned() {
+        let fixture = Fixture::repo();
+        fixture.write_manifest("[skills.registered]\nenabled = false\n");
+        let host = fixture.host("claude");
+        fs::create_dir_all(host.join("installed")).unwrap();
+        fs::create_dir(fixture.canonical("source-only")).unwrap();
+        let state_path = write_state(
+            &fixture,
+            ["gone", "installed", "registered", "source-only"]
+                .into_iter()
+                .map(|name| record(name, "claude", &fixture.canonical(name), &host.join(name)))
+                .collect(),
+        );
+
+        let result = prune(&fixture).arg("--json").assert().success().stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"].as_array().unwrap().len(), 1);
+        assert_eq!(report["pruned"][0]["skill"], "gone");
+        assert_eq!(
+            report["pruned"][0]["reason"],
+            "missing_source_and_destination"
+        );
+        assert_eq!(report["pruned"][0]["destination_exists"], false);
+        assert_eq!(report["kept"], 3);
+        let state = State::load(Some(&state_path)).unwrap();
+        assert_eq!(
+            state
+                .records()
+                .map(|record| record.skill.as_str())
+                .collect::<Vec<_>>(),
+            ["installed", "registered", "source-only"]
+        );
+    }
+
+    #[test]
+    fn explicit_active_registry_protects_absolute_external_skills_root_and_custom_target() {
+        let fixture = Fixture::isolated();
+        let skills = fixture.root.join("outside/shared-skills");
+        let target = fixture.host("external");
+        fixture.write("my-skills.toml", &format!(
+            "schema_version = 1\nskills_root = {}\n[skills.alpha]\n[targets.external]\npath = {}\n",
+            json!(paths::display_path(&skills)), json!(paths::display_path(&target)),
+        ));
+        let state_path = write_state(
+            &fixture,
+            vec![record(
+                "alpha",
+                "external",
+                &skills.join("alpha"),
+                &target.join("alpha"),
+            )],
+        );
+        let result = fixture
+            .command()
+            .env("MY_SKILLS_ROOT", fixture.root.join("invalid-env-root"))
+            .arg("--root")
+            .arg(&fixture.registry)
+            .args(["doctor", "--prune-stale", "--json"])
+            .assert()
+            .success()
+            .stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"], json!([]));
+        assert_eq!(report["kept"], 1);
+        assert_eq!(State::load(Some(&state_path)).unwrap().records().count(), 1);
+        assert!(!fixture.root_cache().exists());
+    }
+
+    #[test]
+    fn non_active_registries_with_custom_targets_and_external_skills_are_kept() {
+        let fixture = Fixture::isolated();
+        let target = fixture.host("non-active-custom");
+        let internal = fixture.root.join("internal");
+        fs::create_dir(&internal).unwrap();
+        fs::write(
+            internal.join("my-skills.toml"),
+            format!(
+                "{MANIFEST}[skills.registered]\n[targets.non-active-custom]\npath = {}\n",
+                json!(paths::display_path(&target)),
+            ),
+        )
+        .unwrap();
+        let external = fixture.root.join("external");
+        let shared_source = fixture.root.join("shared/other");
+        fs::create_dir(&external).unwrap();
+        fs::create_dir_all(&shared_source).unwrap();
+        fs::write(external.join("my-skills.toml"), format!(
+            "schema_version = 1\nskills_root = '../shared'\n[skills.other]\n[targets.non-active-custom]\npath = {}\n", json!(paths::display_path(&target)),
+        )).unwrap();
+        let state_path = write_state(
+            &fixture,
+            vec![
+                record(
+                    "registered",
+                    "non-active-custom",
+                    &internal.join("skills/registered"),
+                    &target.join("registered"),
+                ),
+                record(
+                    "other",
+                    "non-active-custom",
+                    &shared_source,
+                    &target.join("other"),
+                ),
+            ],
+        );
+        let result = prune(&fixture).arg("--json").assert().success().stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"], json!([]));
+        assert_eq!(report["kept"], 2);
+        assert_eq!(State::load(Some(&state_path)).unwrap().records().count(), 2);
+    }
+
+    #[test]
+    fn existing_orphaned_source_and_invalid_ancestor_manifest_are_kept() {
+        let fixture = Fixture::isolated();
+        let orphaned = fixture.root.join("orphaned/skills/orphan");
+        fs::create_dir_all(&orphaned).unwrap();
+        let invalid = fixture.root.join("invalid");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join("my-skills.toml"), "invalid[").unwrap();
+        let state_path = write_state(
+            &fixture,
+            vec![
+                record(
+                    "orphan",
+                    "claude",
+                    &orphaned,
+                    &fixture.host("claude").join("orphan"),
+                ),
+                record(
+                    "unreadable-owner",
+                    "claude",
+                    &invalid.join("skills/unreadable-owner"),
+                    &fixture.host("claude").join("unreadable-owner"),
+                ),
+            ],
+        );
+        let result = prune(&fixture).arg("--json").assert().success().stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"], json!([]));
+        assert_eq!(report["kept"], 2);
+        assert_eq!(State::load(Some(&state_path)).unwrap().records().count(), 2);
+    }
+
+    #[test]
+    fn leftover_paths_are_sorted_unique_and_include_dangling_links() {
+        let fixture = Fixture::repo();
+        let host = fixture.host("hermes");
+        let target = fixture.canonical("link-target");
+        let dangling = host.join("a-dangling");
+        let folder = host.join("z-folder");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        crate::common::link_dir(&target, &dangling);
+        fs::remove_dir(&target).unwrap();
+        assert!(!dangling.exists());
+        write_state(
+            &fixture,
+            vec![
+                record("alpha", "hermes", &fixture.canonical("alpha"), &folder),
+                record("beta", "hermes", &fixture.canonical("beta"), &dangling),
+                record("gamma", "hermes", &fixture.canonical("gamma"), &folder),
+            ],
+        );
+
+        let result = prune(&fixture).arg("--json").assert().success().stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"].as_array().unwrap().len(), 3);
+        assert_eq!(report["pruned"][1]["destination_exists"], true);
+        assert_eq!(
+            report["leftover_paths"],
+            json!([paths::display_path(&dangling), paths::display_path(&folder)])
+        );
+        assert!(fs::symlink_metadata(&dangling).is_ok());
+        assert!(folder.is_dir());
+    }
+
+    #[test]
+    fn no_op_prune_preserves_exact_state_bytes_including_legacy_fields() {
+        let fixture = Fixture::repo();
+        fixture.write_manifest("[skills.alpha]\n");
+        let mut live = record(
+            "alpha",
+            "codex",
+            &fixture.canonical("alpha"),
+            &fixture.host("codex").join("alpha"),
+        );
+        add_legacy_audit(&mut live);
+        let state_path = write_state(&fixture, vec![live]);
+        let before = fs::read(&state_path).unwrap();
+
+        let result = prune(&fixture)
+            .env_remove("MY_SKILLS_ROOT")
+            .arg("--json")
+            .assert()
+            .success()
+            .stderr("");
+        let report = stdout_json(&result);
+        assert_eq!(report["pruned"], json!([]));
+        assert_eq!(report["kept"], 1);
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        assert!(!fixture.root_cache().exists());
     }
 }

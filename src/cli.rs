@@ -98,7 +98,7 @@ pub enum Command {
     Hooks(HooksArgs),
     /// Show how a host connection differs from its canonical skill (read-only)
     Diff(DiffArgs),
-    /// Create a skill draft in skills/<name>/ and register it, disabled
+    /// Create a skill in skills/<name>/, register it enabled, and connect it
     New(NewArgs),
 }
 
@@ -127,6 +127,12 @@ pub struct DoctorArgs {
     /// full validation, and the link probe
     #[arg(long)]
     pub quick: bool,
+    /// Remove stale install records from state
+    #[arg(long)]
+    pub prune_stale: bool,
+    /// Preview stale records without writing state (requires --prune-stale)
+    #[arg(long)]
+    pub dry_run: bool,
     /// Machine-readable output (v1)
     #[arg(long)]
     pub json: bool,
@@ -260,9 +266,12 @@ pub struct SyncArgs {
     /// precedence over --dry-run; not combinable with --json
     #[arg(long)]
     pub check: bool,
-    /// Confirm a write to more than one host
-    #[arg(long)]
+    /// Legacy flag kept for backward compatibility (multi-host sync no longer requires --yes)
+    #[arg(long, hide = true)]
     pub yes: bool,
+    /// Overwrite drifted, conflicted, or unmanaged host entries for explicitly named skill(s)
+    #[arg(long)]
+    pub force: bool,
     /// Keep connections the manifest no longer wants (sync prunes them by default)
     #[arg(long)]
     pub no_prune: bool,
@@ -297,12 +306,15 @@ pub struct ImportArgs {
     /// Overwrite a different canonical skill with the same name
     #[arg(long)]
     pub force: bool,
-    /// Register the imported skill as enabled
+    /// Register the imported skill as enabled (default for new skills)
     #[arg(long, conflicts_with = "disable")]
     pub enable: bool,
-    /// Register the imported skill as disabled
+    /// Register the imported skill as disabled (skips immediate host sync)
     #[arg(long)]
     pub disable: bool,
+    /// Register without immediately syncing to enabled hosts
+    #[arg(long)]
+    pub no_sync: bool,
     /// Show what would change; write nothing
     #[arg(long)]
     pub dry_run: bool,
@@ -349,6 +361,12 @@ pub struct NewArgs {
     /// Frontmatter description (default: a placeholder to replace)
     #[arg(long)]
     pub description: Option<String>,
+    /// Register the new skill as disabled (skips immediate host sync)
+    #[arg(long)]
+    pub disable: bool,
+    /// Register without immediately syncing to enabled hosts
+    #[arg(long)]
+    pub no_sync: bool,
     /// Show what would be created; write nothing
     #[arg(long)]
     pub dry_run: bool,
@@ -440,7 +458,7 @@ pub fn removed_command_hint(raw_args: &[OsString]) -> Option<(&'static str, &'st
             )),
             "share" => Some((
                 "'share' was removed in v1.5.0; use 'my-skills import --from <host>'",
-                "Use 'my-skills import --from <host> --plan' or 'my-skills import --from <host> <skill> --enable|--disable'.",
+                "Use 'my-skills import --from <host> --plan' or 'my-skills import --from <host> <skill>'.",
             )),
             "resolve" => Some((
                 "'resolve' was removed in v1.5.0; use 'my-skills skills <name> --json' for canonical_path",
@@ -472,8 +490,15 @@ impl Command {
 pub fn run(cli: Cli) -> ExitCode {
     if let Some(command) = &cli.command {
         commands::set_json_errors(command.wants_json());
-        if cli.root.is_some() && matches!(command, Command::SetRoot(_) | Command::InitRegistry(_)) {
-            return commands::config_error(ROOT_WITH_SET_ROOT);
+        match command {
+            Command::Doctor(args) if args.dry_run && !args.prune_stale => {
+                // Report this usage error before checking an explicit root.
+                return commands::doctor::run(args);
+            }
+            Command::SetRoot(_) | Command::InitRegistry(_) if cli.root.is_some() => {
+                return commands::config_error(ROOT_WITH_SET_ROOT);
+            }
+            _ => {}
         }
     }
     crate::registry::root::set_explicit_root(cli.root);

@@ -52,7 +52,7 @@ Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/Seosiju/my-skills/main
 ```bash
 my-skills init-registry
 my-skills sync --dry-run      # 무엇을 연결할지 미리 보기
-my-skills sync --yes          # 에이전트에 연결
+my-skills sync                # 에이전트에 연결
 ```
 
 다른 기기에 이미 레지스트리가 있다면 clone해서 연결합니다.
@@ -68,18 +68,17 @@ Windows PowerShell에서는 `~/my-agent-skills` 대신 `"$HOME/my-agent-skills"`
 
 ## 자주 하는 일
 
-새 스킬 추가: 초안을 만들고 `SKILL.md`를 편집한 뒤, 켜고 연결합니다.
+새 스킬 추가: `new`가 `SKILL.md`를 만들고, 켜고, 이 기기의 에이전트에 바로 연결합니다.
 
 ```bash
 my-skills new my-skill --description "언제 이 스킬을 쓸지 한 줄 설명"
-# skills/my-skill/SKILL.md 편집
-my-skills enable my-skill
-my-skills sync my-skill --dry-run
-my-skills sync my-skill --yes
+# skills/my-skill/SKILL.md 편집 — 링크된 에이전트에 바로 반영
 ```
 
 이미 만들어 둔 폴더나 에이전트 폴더 안의 스킬은 `my-skills import <폴더>`나
-`my-skills import --from <호스트> --plan`으로 들여올 수 있습니다.
+`my-skills import --from <호스트> --plan`으로 들여올 수 있습니다(새로 들여온
+스킬도 기본적으로 켜지고 바로 연결됩니다. 원하지 않으면 `--disable`이나
+`--no-sync`를 붙이세요).
 
 지금 어떤 스킬이 어디에 연결돼 있는지 보기:
 
@@ -92,11 +91,12 @@ my-skills doctor   # 사용 중인 레지스트리와 문제가 있는지 확인
 
 ```bash
 my-skills disable my-skill
-my-skills sync --yes
+my-skills sync --dry-run      # 적용 전 미리 보기
+my-skills sync
 ```
 
-명령에 `--dry-run`을 붙이면 아무것도 바꾸지 않고 무엇을 할지만 보여 줍니다. 여러
-에이전트에 한꺼번에 쓰는 명령은 `--yes`를 붙여야 실행됩니다.
+명령에 `--dry-run`을 붙이면 아무것도 바꾸지 않고 무엇을 할지만 보여 줍니다.
+호스트 폴더에 로컬 수정이나 충돌이 있으면 `sync`가 멈추고 확인·해결 명령을 안내합니다.
 
 스킬 보안은 레지스트리 소유자의 몫입니다. 자격 증명 유출을 점검하려면 gitleaks나 GitHub secret scanning 같은 전용 도구를 사용하세요.
 

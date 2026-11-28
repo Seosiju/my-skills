@@ -159,7 +159,7 @@ fn prepare_with(
                         kind,
                     }));
                 }
-                Created::NeedsCopy { reason } if item.action == Action::Convert => {
+                Created::NeedsCopy { reason } if item.action == Action::Convert && !item.forced => {
                     return Ok(Some(PreparedConnection::KeepCopyFallback { reason }));
                 }
                 Created::NeedsCopy { reason } => Connection::CopyFallback { reason },
@@ -211,7 +211,9 @@ pub(crate) fn apply_prepared_group(
             let hash = hash_directory(&item.source)?;
             let records = targets.map(|target| record_for(target, &connection, hash.clone()));
             let converting = item.action == Action::Convert;
-            let expected = if converting {
+            let expected = if item.forced {
+                link::entry_kind(dest)?
+            } else if converting {
                 EntryKind::Dir
             } else {
                 EntryKind::Missing
@@ -248,9 +250,16 @@ pub(crate) fn apply_prepared_group(
             let stage = stage_near(dest)?;
             let entry = stage.path().join(&item.skill);
             copy_tree(&snapshot.path, &entry)?;
-            let (expected, outcome) = match item.action {
-                Action::Create => (EntryKind::Missing, Outcome::Created(connection.clone())),
-                Action::Update => (EntryKind::Dir, Outcome::Updated),
+            let outcome = match item.action {
+                Action::Create => Outcome::Created(connection.clone()),
+                Action::Update => Outcome::Updated,
+                Action::Convert => Outcome::Converted(connection.clone()),
+                _ => unreachable!("only copy writes have a snapshot"),
+            };
+            let expected = match item.action {
+                _ if item.forced => link::entry_kind(dest)?,
+                Action::Create => EntryKind::Missing,
+                Action::Update => EntryKind::Dir,
                 Action::Convert => {
                     let kind = link::entry_kind(dest)?;
                     if !link::is_managed_link(dest, &item.source) {
@@ -259,7 +268,7 @@ pub(crate) fn apply_prepared_group(
                             dest.display()
                         )));
                     }
-                    (kind, Outcome::Converted(connection.clone()))
+                    kind
                 }
                 _ => unreachable!("only copy writes have a snapshot"),
             };
@@ -323,15 +332,27 @@ fn remove(item: &PlanItem, state: &mut State) -> Result<Applied> {
         commit_record_change(state, key, None).map_err(|err| Error::StateSave(Box::new(err)))?;
         return Ok(Applied::new(Outcome::Removed, None));
     }
-    let backup = match link::entry_kind(dest)? {
-        EntryKind::Missing => None,
-        EntryKind::Link(_) | EntryKind::Dir => Some(move_to_backup(dest)?),
-        EntryKind::File => {
-            return Err(Error::Refused(format!(
-                "{} is a file, not a managed connection",
-                dest.display()
-            )));
+    let kind = link::entry_kind(dest)?;
+    let backup = if kind == EntryKind::Missing {
+        None
+    } else {
+        if !item.forced {
+            let clean = match (item.mode, kind) {
+                (InstallMode::Link, EntryKind::Link(_)) => {
+                    link::is_managed_link(dest, &item.source)
+                }
+                (InstallMode::Copy, EntryKind::Dir) => {
+                    let actual = hash_directory(dest)?;
+                    installed_copy_hash(item, state, kind)
+                        .is_some_and(|expected| expected == actual)
+                }
+                _ => false,
+            };
+            if !clean {
+                return Err(Error::CopyConflict(display_path(dest)));
+            }
         }
+        Some(move_to_backup(dest)?)
     };
     let key = (item.skill.clone(), item.host.clone());
     if let Err(err) = commit_record_change(state, key, None) {
@@ -342,7 +363,7 @@ fn remove(item: &PlanItem, state: &mut State) -> Result<Applied> {
 }
 
 fn installed_copy_hash(item: &PlanItem, state: &State, expected: EntryKind) -> Option<String> {
-    if expected != EntryKind::Dir {
+    if item.forced || expected != EntryKind::Dir {
         return None;
     }
     state
@@ -399,18 +420,13 @@ fn commit_record_changes(
     Ok(())
 }
 
-/// Remove a managed connection: links with `remove_link`, copies only after
-/// confirming they are real directories. The planner already checked the
-/// copy's hash (I5).
+/// Delete a backup according to the type of the entry moved aside.
 fn remove_connection(dest: &Path) -> Result<()> {
     match link::entry_kind(dest)? {
         EntryKind::Missing => Ok(()),
         EntryKind::Link(_) => link::remove_link(dest),
         EntryKind::Dir => remove_real_dir(dest),
-        EntryKind::File => Err(Error::Refused(format!(
-            "{} is a file, not a managed connection",
-            dest.display()
-        ))),
+        EntryKind::File => fs::remove_file(dest).map_err(|err| Error::io(dest, err)),
     }
 }
 
@@ -664,6 +680,8 @@ mod tests {
             reason: String::new(),
             mode: InstallMode::Link,
             source_hash: None,
+            forced: false,
+            block_kind: None,
         };
         let reason = "link unavailable";
         let force_fallback = |_: &Path, _: &Path| {

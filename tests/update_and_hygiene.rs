@@ -355,7 +355,7 @@ mod repo_skills_smoke {
 
         let bootstrap = cli_stdout(&mut by_env(), &["bootstrap", "--dry-run"]);
         assert!(
-            bootstrap.contains("would run: my-skills sync --yes --dry-run")
+            bootstrap.contains("would run: my-skills sync --dry-run")
                 && bootstrap.contains("  git hooks: skipped (not a Git repository)"),
             "{bootstrap}"
         );
@@ -500,10 +500,11 @@ mod public_hygiene {
     }
 
     #[test]
-    fn my_jira_uses_example_config_not_tracked_private_config() {
+    fn my_jira_is_not_a_tracked_public_seed() {
         let tracked: BTreeSet<String> = tracked_files().into_iter().collect();
+        assert!(!tracked.contains("skills/my-jira/SKILL.md"));
         assert!(!tracked.contains("skills/my-jira/config.json"));
-        assert!(tracked.contains("skills/my-jira/config.example.json"));
+        assert!(!tracked.contains("skills/my-jira/config.example.json"));
     }
 
     #[test]
@@ -521,9 +522,64 @@ mod public_hygiene {
     }
 
     #[test]
+    fn cli_inventory_seed_is_clean_and_compact() {
+        let retired_tokens = [
+            "twg",
+            "oh-my-claudecode",
+            "omo-",
+            "hermes",
+            "codegraph",
+            "graphify",
+            "gws",
+            "my-jira",
+        ];
+        let tracked_seed_files: BTreeSet<String> = tracked_files()
+            .into_iter()
+            .filter(|rel| rel.starts_with("skills/cli-inventory/"))
+            .collect();
+        let expected_seed_files: BTreeSet<String> = [
+            "skills/cli-inventory/SKILL.md",
+            "skills/cli-inventory/references/inventory-schema.md",
+            "skills/cli-inventory/scripts/scan_tools.py",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            tracked_seed_files, expected_seed_files,
+            "unexpected tracked files under skills/cli-inventory/"
+        );
+        let mut seed_files = BTreeSet::new();
+        for (rel, text) in tracked_text() {
+            if !rel.starts_with("skills/cli-inventory/") {
+                continue;
+            }
+            seed_files.insert(rel.clone());
+            let lower = text.to_ascii_lowercase();
+            for token in retired_tokens {
+                assert!(
+                    !lower.contains(token),
+                    "{rel} contains retired/personal token {token:?}"
+                );
+            }
+        }
+        assert_eq!(
+            seed_files, expected_seed_files,
+            "expected all tracked skills/cli-inventory/ files to be scanned as text"
+        );
+        let skill_md = fs::read_to_string(repo_root().join("skills/cli-inventory/SKILL.md"))
+            .expect("read skills/cli-inventory/SKILL.md");
+        let line_count = skill_md.lines().count();
+        assert!(
+            line_count <= 80,
+            "skills/cli-inventory/SKILL.md has {line_count} lines (max 80)"
+        );
+    }
+
+    #[test]
     fn roadmap_links_seed_design() {
         let roadmap = fs::read_to_string(
-            repo_root().join("docs/2026-06-30-my-skills-open-source-roadmap.md"),
+            repo_root().join("docs/releases/v0.x/2026-06-30-my-skills-open-source-roadmap.md"),
         )
         .unwrap();
         assert!(roadmap.contains("docs/2026-07-01-default-skills-seed-design.md"));

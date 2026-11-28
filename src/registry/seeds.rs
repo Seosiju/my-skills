@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use include_dir::File;
 use tempfile::NamedTempFile;
 
+use crate::drive::hash;
 use crate::drive::link::{EntryKind, entry_kind};
 use crate::registry::catalog::display_path;
 use crate::registry::edit::native_text;
@@ -17,11 +18,7 @@ use crate::{
     registry::root,
 };
 
-const SEED_SKILLS: [(&str, bool); 3] = [
-    ("cli-inventory", true),
-    ("my-skills", true),
-    ("my-jira", false),
-];
+const SEED_SKILLS: [(&str, bool); 2] = [("cli-inventory", true), ("my-skills", true)];
 const SEED_HOSTS: &str = r#"["claude", "codex", "agy"]"#;
 // Record the package version that supplied the embedded seeds.
 const SEED_REVISION: &str = env!("CARGO_PKG_VERSION");
@@ -37,7 +34,7 @@ macro_rules! seed_file {
 
 // Match the Python 0.4.x wheel's force-include list. Embedding the entire skills/ tree
 // would put untracked machine-local files into the binary.
-const SEED_FILES: [File<'static>; 9] = [
+const SEED_FILES: [File<'static>; 7] = [
     seed_file!("cli-inventory/SKILL.md"),
     seed_file!("cli-inventory/references/inventory-schema.md"),
     seed_file!("cli-inventory/scripts/scan_tools.py"),
@@ -45,9 +42,27 @@ const SEED_FILES: [File<'static>; 9] = [
     seed_file!("my-skills/references/commands.md"),
     seed_file!("my-skills/references/hosts.md"),
     seed_file!("my-skills/references/setup.md"),
-    seed_file!("my-jira/SKILL.md"),
-    seed_file!("my-jira/config.example.json"),
 ];
+
+pub(crate) fn is_builtin_seed(name: &str) -> bool {
+    SEED_SKILLS.iter().any(|(seed, _)| *seed == name)
+}
+
+pub(crate) fn bundled_revision() -> &'static str {
+    SEED_REVISION
+}
+
+pub(crate) fn embedded_seed_hash(name: &str) -> Option<String> {
+    if !is_builtin_seed(name) {
+        return None;
+    }
+    let prefix = format!("{name}/");
+    Some(hash::hash_entries(SEED_FILES.iter().filter_map(|file| {
+        let path = file.path().to_str().expect("embedded seed path is UTF-8");
+        path.strip_prefix(&prefix)
+            .map(|relative| (relative, file.contents()))
+    })))
+}
 
 const DEFAULT_REGISTRY: &str = "~/my-agent-skills";
 const README_TITLE: &str = "Private Agent Skill Registry";
@@ -86,16 +101,17 @@ Install the public Rust `my-skills` CLI using the release installer for your
 platform. See the [tool repo README](https://github.com/Seosiju/my-skills/tree/main#install-the-cli).
 Run `my-skills --version` to check the installation.
 
-Return to this registry. Create a draft with `my-skills new <name>` or edit
-canonical skills under `skills/<name>/SKILL.md` (run `my-skills skills <name> --json`
-to read its `canonical_path`), then preview (`--dry-run` or `--dry-run --json`
-for agents) and apply. Add `--yes` after reviewing a plan for multiple hosts.
+Return to this registry. Create a skill with `my-skills new <name>` (it enables
+and connects the skill right away) or edit canonical skills under
+`skills/<name>/SKILL.md` (run `my-skills skills <name> --json` to read its
+`canonical_path`). Preview changes with `--dry-run` (or `--dry-run --json` for
+agents) and reconcile with `my-skills sync`.
 
 ```bash
 my-skills skills
-my-skills new my-skill
-my-skills sync --dry-run
-my-skills sync --yes
+my-skills new my-skill    # creates, enables, and connects immediately
+my-skills sync --dry-run  # preview changes before applying
+my-skills sync
 my-skills hooks status    # init-registry installed the hooks: check on commit, sync after
 ```
 
@@ -391,6 +407,19 @@ fn git(target: &Path, args: &[&str]) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_seed_hashes_match_written_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        write_seeds(dir.path()).unwrap();
+        for (name, _) in SEED_SKILLS {
+            assert_eq!(
+                hash::hash_directory(&dir.path().join(name)).unwrap(),
+                embedded_seed_hash(name).unwrap(),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn init_registry_prompt_accepts_empty_default() {

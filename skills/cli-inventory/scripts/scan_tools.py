@@ -57,24 +57,22 @@ EXPECTED = ("git", "python3", "uv", "node", "npm", "gh", "rg", "jq")
 # when you want a command called out. Nothing is hidden by leaving one out.
 SERVICE_LABELS: dict[str, str] = {
     "gh": "GitHub",
-    "twg": "Atlassian (Teamwork Graph)",
     "claude": "Anthropic Claude Code",
     "codex": "OpenAI Codex",
+    "agy": "Antigravity CLI",
     "gemini": "Google Gemini",
     "gcloud": "Google Cloud",
+    "aws": "AWS",
     "kubectl": "Kubernetes",
-    "gws": "Google Workspace",
+    "docker": "Docker",
     "supabase": "Supabase",
-    "codegraph": "CodeGraph (local code intel)",
-    "my-skills": "my-skills registry (local)",
-    "hermes": "Hermes (local agent)",
-    "graphify": "graphify (local)",
+    "my-skills": "my-skills registry",
 }
 
 # Commands matching any of these glob patterns are treated as internal noise and
-# left out of the listing (e.g. oh-my-claudecode's omo-* hook scripts). Edit to
+# left out of the listing (for example, ("internal-*", "*-hook")). Edit to
 # taste; a pattern is matched against the command name only.
-EXCLUDE = ("omo-*",)
+EXCLUDE: tuple[str, ...] = ()
 
 # Tried in order to read a tool's version; the first that prints a non-error
 # line wins. Tools disagree on the flag, so we probe rather than assume.
@@ -215,7 +213,7 @@ def resolve_service_clis() -> list[dict]:
     """Resolve the labelled service CLIs that are actually installed.
 
     Driven by ``SERVICE_LABELS`` and resolved via ``which`` so the command name
-    is what you invoke (``gws``), independent of the package that ships it.
+    is what you invoke (``gh``), independent of the package that ships it.
     """
     rows: list[dict] = []
     for name, service in SERVICE_LABELS.items():
@@ -237,7 +235,7 @@ def resolve_service_clis() -> list[dict]:
 def resolve_user_commands(labelled: set[str]) -> list[dict]:
     """Individually-installed binaries in the user bin directories.
 
-    These are atomic installs (one file = one tool: ``twg``, ``mise``, ``node``),
+    These are atomic installs (one file = one tool: ``uv``, ``mise``, ``node``),
     unlike package-manager formulae which can ship dozens of binaries. Labelled
     service CLIs and EXCLUDE matches are left out (services are listed
     separately; EXCLUDE drops internal hook scripts).

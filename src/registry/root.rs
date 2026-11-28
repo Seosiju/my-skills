@@ -445,17 +445,3 @@ pub fn select_requested<'m>(
     let hosts = resolve_hosts(manifest, host)?;
     Ok((skills, hosts))
 }
-
-/// v0.4.1 `confirm_multi_host_write`: writing to more than one host needs
-/// `--yes`. Prints the v0.4.1 error and returns false when refused.
-pub fn confirm_multi_host_write(hosts: &[String], yes: bool) -> bool {
-    if hosts.len() <= 1 || yes {
-        return true;
-    }
-    eprintln!(
-        "error: this command writes to multiple hosts ({}). \
-         Re-run with --yes after reviewing a dry-run plan.",
-        hosts.join(", ")
-    );
-    false
-}
