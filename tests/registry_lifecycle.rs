@@ -67,6 +67,29 @@ mod registry_init {
     }
 
     #[test]
+    fn init_registry_seeds_are_current_in_doctor() {
+        let fixture = Fixture::new();
+        init(&fixture).arg("--no-git").assert().success();
+        let report = json(
+            fixture
+                .command()
+                .args(["doctor", "--no-update-check", "--json"]),
+        );
+        let expected = ["cli-inventory", "my-skills"].map(|name| {
+            let hash = my_skills::drive::hash::hash_directory(&fixture.canonical(name)).unwrap();
+            serde_json::json!({
+                "skill": name,
+                "status": "current",
+                "installed_revision": env!("CARGO_PKG_VERSION"),
+                "bundled_revision": env!("CARGO_PKG_VERSION"),
+                "installed_hash": hash,
+                "bundled_hash": hash,
+            })
+        });
+        assert_eq!(report["seeds"].as_array().unwrap(), &expected);
+    }
+
+    #[test]
     fn init_registry_does_not_restore_removed_skills_or_delete_local_data() {
         let fixture = Fixture::new();
         init(&fixture).arg("--no-git").assert().success();
