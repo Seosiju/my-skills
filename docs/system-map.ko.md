@@ -15,7 +15,7 @@
 | --- | --- |
 | **툴 저장소** (tool repo) | GitHub의 `Seosiju/my-skills` 공개 저장소. CLI의 Rust 소스와 시드 스킬이 있다. 사용자의 스킬을 두는 곳이 아니다. |
 | **CLI** | 설치된 `my-skills` 실행 파일 하나. GitHub Releases에서 받고, `my-skills update`로 올린다. |
-| **시드 스킬** | 툴 저장소 `skills/`에 있는 기본 스킬 세 개(`my-skills`, `cli-inventory`, `my-jira`). 바이너리 안에 들어 있다. `init-registry`가 새 레지스트리를 만들 때 처음 한 번 복사한다. `my-skills` 시드는 에이전트에게 CLI 사용법을 가르치는 안내서다. |
+| **시드 스킬** | 툴 저장소 `skills/`에 있는 기본 스킬 두 개(`cli-inventory`, `my-skills`). 바이너리 안에 들어 있다. `init-registry`가 새 레지스트리를 만들 때 처음 한 번 복사한다. `my-skills` 시드는 에이전트에게 CLI 사용법을 가르치는 안내서다. |
 | **레지스트리** (registry) | 사용자의 스킬 저장소. 기본 위치는 `~/my-agent-skills`이고, 보통 private Git 저장소다. |
 | **정본** (canonical) | 레지스트리의 `skills/<이름>/`. 스킬을 고칠 때는 항상 여기를 고친다. |
 | **매니페스트** | 레지스트리의 `my-skills.toml`이다. 등록된 스킬, 켜짐/꺼짐, 그룹, 대상 호스트, 연결 방식을 적는다. 기기마다 다른 설정은 Git에서 빠지는 `my-skills.local.toml`에 둔다. |
@@ -53,7 +53,7 @@
 툴 저장소 (GitHub, 개발할 때만 clone)
 └── my-skills/
     ├── src/                      ← CLI 소스 (6장)
-    ├── skills/                   ← 시드 스킬 3개 (바이너리에 들어감)
+    ├── skills/                   ← 시드 스킬 2개 (바이너리에 들어감)
     ├── tests/                    ← 기능별 통합 테스트 10개 + 공통 헬퍼
     └── docs/
 

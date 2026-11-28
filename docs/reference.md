@@ -424,8 +424,8 @@ my-skills data-path cli-inventory --create
 For skills that need private settings, commit only a template such as `skills/<name>/config.example.json`, then copy it to the skill's data directory and edit the real `config.json` there:
 
 ```bash
-config_dir="$(my-skills data-path my-jira --create)"
-cp skills/my-jira/config.example.json "$config_dir/config.json"
+config_dir="$(my-skills data-path my-service --create)"
+cp skills/my-service/config.example.json "$config_dir/config.json"
 $EDITOR "$config_dir/config.json"
 ```
 
@@ -452,4 +452,3 @@ The project-scope path is `.agents/skills`.
 
 - `cli-inventory` — Scans the CLI tools installed on this machine and saves a machine-local inventory you can read back quickly.
 - `my-skills` — Guides your agents through listing, creating, importing, and syncing skills with the CLI.
-- `my-jira` — Disabled-by-default Jira/Atlassian starter skill showing the machine-local `config.example.json` pattern.
