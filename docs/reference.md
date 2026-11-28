@@ -310,9 +310,20 @@ exit `2` on validation/name (`invalid_name`), collision (`already_exists`),
 
 Run `my-skills doctor --quick --json` for registry metadata, manifest health,
 and host and connection diagnostics. It skips the update lookup, Git and hook
-diagnostics, full validation, and the link probe. In quick JSON, `update` and
-`link_capability.kind` are `not_checked`. `registry_git`, `hooks`,
-`hooks_error`, and `full_validation` are `null`.
+diagnostics, seed freshness checks, full validation, and the link probe. In
+quick JSON, `update` and `link_capability.kind` are `not_checked`.
+`registry_git`, `hooks`, `hooks_error`, `seeds`, and `full_validation` are
+`null`.
+
+In full `doctor` (without `--quick`), when a manifest is loaded, `doctor`
+compares any registered built-in seed skills (`cli-inventory`, `my-skills` with
+empty or `"builtin-seed"` `source_type`, enabled or disabled) against the
+bundled seed hashes and reports `current`, `outdated`, `customized`, `missing`,
+or `error` (with CRLF-to-LF tolerance for Windows checkouts). Text output prints
+a `Seeds:` section when at least one built-in seed is registered, and JSON
+includes `seeds: [{skill, status, installed_revision, bundled_revision,
+installed_hash, bundled_hash, error?}]`. Doctor remains strictly read-only and
+never overwrites registry seed files.
 
 Both `doctor` and `doctor --quick` report catalog description cost per enabled
 host. Text output prints a `Catalog:` summary line (or `Catalog: no enabled hosts`),
@@ -424,8 +435,8 @@ my-skills data-path cli-inventory --create
 For skills that need private settings, commit only a template such as `skills/<name>/config.example.json`, then copy it to the skill's data directory and edit the real `config.json` there:
 
 ```bash
-config_dir="$(my-skills data-path my-jira --create)"
-cp skills/my-jira/config.example.json "$config_dir/config.json"
+config_dir="$(my-skills data-path my-service --create)"
+cp skills/my-service/config.example.json "$config_dir/config.json"
 $EDITOR "$config_dir/config.json"
 ```
 
@@ -452,4 +463,3 @@ The project-scope path is `.agents/skills`.
 
 - `cli-inventory` — Scans the CLI tools installed on this machine and saves a machine-local inventory you can read back quickly.
 - `my-skills` — Guides your agents through listing, creating, importing, and syncing skills with the CLI.
-- `my-jira` — Disabled-by-default Jira/Atlassian starter skill showing the machine-local `config.example.json` pattern.

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 This project follows a GitHub-first release flow. Git tags and GitHub Releases
 are the release source of truth while PyPI publishing remains undecided.
 
+## [1.5.1] - 2026-11-29
+
+### Changed
+
+- **Cleaner public starter seeds (2 built-in seeds):**
+  - Removed the personal `my-jira` starter skill from the public tool repo and `init-registry` embedded seeds. Existing personal registries that already have `skills/my-jira/` are untouched and continue working normally.
+  - Refined `skills/cli-inventory/` into a cleaner, lighter public starter skill (`SKILL.md` trimmed to 74 lines; removed personal/legacy CLI labels and exclusion patterns from `scripts/scan_tools.py`).
+  - Added `.gitattributes` (`skills/** text eol=lf`) so bundled seed files embed consistent LF line endings across macOS, Linux, and Windows builds.
+  - Aligned the tool repository's root `my-skills.toml` default `install_mode` to `"link"`.
+
+### Added
+
+- **Seed freshness diagnostics in `my-skills doctor`:**
+  - Full `my-skills doctor` now compares registered built-in seed skills (`cli-inventory`, `my-skills`, enabled or disabled, with empty or `"builtin-seed"` `source_type`) against the CLI's bundled seed hashes (with CRLF→LF fallback tolerance for Windows checkouts and symlinked canonical directories).
+  - Prints a `Seeds:` section when built-in seeds are present (`current`, `outdated`, `customized`, `missing`, `error`) and exposes `"seeds"` in `doctor --json` (`null` in `--quick` or when no manifest is loaded). `doctor` remains read-only and exits `0` regardless of seed freshness.
+
 ## [1.5.0] - 2026-11-27
 
 ### Changed
