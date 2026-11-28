@@ -4562,7 +4562,13 @@ mod agent_ux_p1_b {
             json!({"link": 0, "copy": 1, "fallback": 0})
         );
 
-        for key in ["registry_git", "hooks", "hooks_error", "full_validation"] {
+        for key in [
+            "registry_git",
+            "hooks",
+            "hooks_error",
+            "seeds",
+            "full_validation",
+        ] {
             assert_eq!(report.get(key), Some(&Value::Null), "{key}");
         }
         assert_eq!(report["update"], "not_checked");

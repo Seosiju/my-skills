@@ -9,12 +9,14 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use crate::cli::DoctorArgs;
-use crate::drive::link::{self, Created, LinkKind};
+use crate::drive::hash;
+use crate::drive::link::{self, Created, EntryKind, LinkKind};
 use crate::drive::state::{self, InstallRecord, State};
 use crate::git::hooks::{self, Git, HookStatus};
 use crate::registry::catalog::{self, CatalogCost};
-use crate::registry::manifest::{self, InstallMode, Manifest};
+use crate::registry::manifest::{self, InstallMode, Manifest, Skill};
 use crate::registry::root::{self, RootSource};
+use crate::registry::seeds;
 use crate::{check::validate, drive::hosts, drive::plan, platform::paths, update};
 
 #[derive(Serialize)]
@@ -34,6 +36,7 @@ struct Report {
     hooks: Option<HookStatus>,
     hooks_error: Option<String>,
     connections: Connections,
+    seeds: Option<Vec<SeedStatus>>,
     full_validation: Option<FullValidation>,
     #[serde(skip)]
     ignored_legacy_audit: bool,
@@ -152,6 +155,28 @@ fn is_known_host(name: &str) -> bool {
     hosts::ALL.iter().any(|host| host.name == name)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SeedFreshness {
+    Current,
+    Outdated,
+    Customized,
+    Missing,
+    Error,
+}
+
+#[derive(Debug, Serialize)]
+struct SeedStatus {
+    skill: String,
+    status: SeedFreshness,
+    installed_revision: Option<String>,
+    bundled_revision: &'static str,
+    installed_hash: Option<String>,
+    bundled_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 #[derive(Serialize)]
 struct FullValidation {
     checked: usize,
@@ -242,6 +267,19 @@ impl Report {
             hooks: hook_status,
             hooks_error,
             connections,
+            seeds: manifest.as_ref().filter(|_| !args.quick).map(|manifest| {
+                manifest
+                    .skills
+                    .values()
+                    .filter(|skill| {
+                        skill.source_type.is_empty() || skill.source_type == "builtin-seed"
+                    })
+                    .filter_map(|skill| {
+                        let bundled_hash = seeds::embedded_seed_hash(&skill.name)?;
+                        Some(SeedStatus::collect(manifest, skill, bundled_hash))
+                    })
+                    .collect()
+            }),
             ignored_legacy_audit: manifest.as_ref().is_some_and(|m| m.ignored_legacy_audit),
             full_validation: manifest
                 .as_ref()
@@ -339,6 +377,12 @@ impl Report {
             println!("  not checked");
         }
         self.connections.print();
+        if let Some(seeds) = self.seeds.as_ref().filter(|seeds| !seeds.is_empty()) {
+            println!("\nSeeds:");
+            for seed in seeds {
+                seed.print();
+            }
+        }
         if let Some(validation) = &self.full_validation {
             validation.print();
         } else {
@@ -860,6 +904,82 @@ impl Connections {
             );
         }
         print_warnings(&self.warnings);
+    }
+}
+
+impl SeedStatus {
+    fn collect(manifest: &Manifest, skill: &Skill, bundled_hash: String) -> Self {
+        let installed_revision =
+            (!skill.source_revision.is_empty()).then(|| skill.source_revision.clone());
+        let bundled_revision = seeds::bundled_revision();
+        let mut report = Self {
+            skill: skill.name.clone(),
+            status: SeedFreshness::Missing,
+            installed_revision,
+            bundled_revision,
+            installed_hash: None,
+            bundled_hash,
+            error: None,
+        };
+        let skill_dir = manifest.skill_dir(&skill.name);
+        let resolved = match link::entry_kind(&skill_dir) {
+            Ok(EntryKind::Missing | EntryKind::File) => return report,
+            Ok(EntryKind::Dir) => skill_dir,
+            Ok(EntryKind::Link(_)) => match fs::canonicalize(&skill_dir) {
+                Ok(resolved) if resolved.is_dir() => resolved,
+                _ => return report,
+            },
+            Err(err) => return report.with_error(&err),
+        };
+        let raw_hash = match hash::hash_directory(&resolved) {
+            Ok(raw_hash) => raw_hash,
+            Err(err) => return report.with_error(&err),
+        };
+        if raw_hash == report.bundled_hash {
+            report.status = SeedFreshness::Current;
+            report.installed_hash = Some(raw_hash);
+            return report;
+        }
+        let lf_match = hash::hash_directory_lf(&resolved)
+            .ok()
+            .filter(|lf_hash| *lf_hash == report.bundled_hash);
+        if let Some(lf_hash) = lf_match {
+            report.status = SeedFreshness::Current;
+            report.installed_hash = Some(lf_hash);
+            return report;
+        }
+        report.status = if report.installed_revision.as_deref() == Some(bundled_revision) {
+            SeedFreshness::Customized
+        } else {
+            SeedFreshness::Outdated
+        };
+        report.installed_hash = Some(raw_hash);
+        report
+    }
+
+    fn with_error(mut self, err: &crate::Error) -> Self {
+        self.status = SeedFreshness::Error;
+        self.error = Some(display_error(err));
+        self
+    }
+
+    fn print(&self) {
+        let bundled = self.bundled_revision;
+        let status = match self.status {
+            SeedFreshness::Current => format!("current ({bundled})"),
+            SeedFreshness::Outdated => match &self.installed_revision {
+                Some(rev) => {
+                    format!("outdated (installed at {rev}; differs from bundled {bundled})")
+                }
+                None => format!("outdated (differs from bundled {bundled})"),
+            },
+            SeedFreshness::Customized => format!("customized ({bundled}; edited locally)"),
+            SeedFreshness::Missing => "missing (expected directory under skills/)".into(),
+            SeedFreshness::Error => {
+                format!("error ({})", self.error.as_deref().unwrap_or_default())
+            }
+        };
+        println!("  {:13}  {status}", self.skill);
     }
 }
 

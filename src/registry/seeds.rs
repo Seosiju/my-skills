@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use include_dir::File;
 use tempfile::NamedTempFile;
 
+use crate::drive::hash;
 use crate::drive::link::{EntryKind, entry_kind};
 use crate::registry::catalog::display_path;
 use crate::registry::edit::native_text;
@@ -42,6 +43,26 @@ const SEED_FILES: [File<'static>; 7] = [
     seed_file!("my-skills/references/hosts.md"),
     seed_file!("my-skills/references/setup.md"),
 ];
+
+pub(crate) fn is_builtin_seed(name: &str) -> bool {
+    SEED_SKILLS.iter().any(|(seed, _)| *seed == name)
+}
+
+pub(crate) fn bundled_revision() -> &'static str {
+    SEED_REVISION
+}
+
+pub(crate) fn embedded_seed_hash(name: &str) -> Option<String> {
+    if !is_builtin_seed(name) {
+        return None;
+    }
+    let prefix = format!("{name}/");
+    Some(hash::hash_entries(SEED_FILES.iter().filter_map(|file| {
+        let path = file.path().to_str().expect("embedded seed path is UTF-8");
+        path.strip_prefix(&prefix)
+            .map(|relative| (relative, file.contents()))
+    })))
+}
 
 const DEFAULT_REGISTRY: &str = "~/my-agent-skills";
 const README_TITLE: &str = "Private Agent Skill Registry";
@@ -385,6 +406,19 @@ fn git(target: &Path, args: &[&str]) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_seed_hashes_match_written_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        write_seeds(dir.path()).unwrap();
+        for (name, _) in SEED_SKILLS {
+            assert_eq!(
+                hash::hash_directory(&dir.path().join(name)).unwrap(),
+                embedded_seed_hash(name).unwrap(),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn init_registry_prompt_accepts_empty_default() {
