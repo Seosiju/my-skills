@@ -45,12 +45,8 @@ mod registry_init {
         let manifest = fixture.config();
         assert_eq!(manifest["defaults"]["install_mode"].as_str(), Some("link"));
         let skills = manifest["skills"].as_table().unwrap();
-        assert_eq!(skills.len(), 3);
-        for (name, enabled) in [
-            ("cli-inventory", true),
-            ("my-skills", true),
-            ("my-jira", false),
-        ] {
+        assert_eq!(skills.len(), 2);
+        for (name, enabled) in [("cli-inventory", true), ("my-skills", true)] {
             let row = &skills[name];
             assert_eq!(row["enabled"].as_bool(), Some(enabled));
             assert_eq!(
@@ -207,7 +203,7 @@ mod registry_init {
             .iter()
             .map(|row| row["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["cli-inventory", "my-jira", "my-skills"]);
+        assert_eq!(names, ["cli-inventory", "my-skills"]);
     }
 
     #[test]
@@ -266,8 +262,6 @@ mod registry_init {
             "cli-inventory/SKILL.md",
             "cli-inventory/references/inventory-schema.md",
             "cli-inventory/scripts/scan_tools.py",
-            "my-jira/SKILL.md",
-            "my-jira/config.example.json",
         ]
         .map(String::from)
         .into();
@@ -334,7 +328,7 @@ mod registry_init {
             git(&fixture, &["ls-tree", "-r", "--name-only", "HEAD"]),
             expected
         );
-        assert!(!fixture.canonical("my-jira").join("config.json").exists());
+        assert!(!fixture.canonical("my-jira").exists());
     }
 
     #[test]
@@ -435,7 +429,7 @@ mod registry_init {
             fs::read_dir(fixture.registry.join("skills"))
                 .unwrap()
                 .count(),
-            3
+            2
         );
         assert!(
             fixture

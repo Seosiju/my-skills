@@ -500,10 +500,11 @@ mod public_hygiene {
     }
 
     #[test]
-    fn my_jira_uses_example_config_not_tracked_private_config() {
+    fn my_jira_is_not_a_tracked_public_seed() {
         let tracked: BTreeSet<String> = tracked_files().into_iter().collect();
+        assert!(!tracked.contains("skills/my-jira/SKILL.md"));
         assert!(!tracked.contains("skills/my-jira/config.json"));
-        assert!(tracked.contains("skills/my-jira/config.example.json"));
+        assert!(!tracked.contains("skills/my-jira/config.example.json"));
     }
 
     #[test]

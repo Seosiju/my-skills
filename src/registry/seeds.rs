@@ -17,11 +17,7 @@ use crate::{
     registry::root,
 };
 
-const SEED_SKILLS: [(&str, bool); 3] = [
-    ("cli-inventory", true),
-    ("my-skills", true),
-    ("my-jira", false),
-];
+const SEED_SKILLS: [(&str, bool); 2] = [("cli-inventory", true), ("my-skills", true)];
 const SEED_HOSTS: &str = r#"["claude", "codex", "agy"]"#;
 // Record the package version that supplied the embedded seeds.
 const SEED_REVISION: &str = env!("CARGO_PKG_VERSION");
@@ -37,7 +33,7 @@ macro_rules! seed_file {
 
 // Match the Python 0.4.x wheel's force-include list. Embedding the entire skills/ tree
 // would put untracked machine-local files into the binary.
-const SEED_FILES: [File<'static>; 9] = [
+const SEED_FILES: [File<'static>; 7] = [
     seed_file!("cli-inventory/SKILL.md"),
     seed_file!("cli-inventory/references/inventory-schema.md"),
     seed_file!("cli-inventory/scripts/scan_tools.py"),
@@ -45,8 +41,6 @@ const SEED_FILES: [File<'static>; 9] = [
     seed_file!("my-skills/references/commands.md"),
     seed_file!("my-skills/references/hosts.md"),
     seed_file!("my-skills/references/setup.md"),
-    seed_file!("my-jira/SKILL.md"),
-    seed_file!("my-jira/config.example.json"),
 ];
 
 const DEFAULT_REGISTRY: &str = "~/my-agent-skills";
