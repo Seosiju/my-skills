@@ -62,6 +62,210 @@ pub fn sync_locked(
     sync_manifest_with_resolution(manifest, args, Some(resolution), None)
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NextAction {
+    pub intent: &'static str,
+    pub command: String,
+    pub summary: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SyncedHostResult {
+    pub host: String,
+    pub action: String,
+    pub result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<NextAction>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ImmediateSyncSummary {
+    pub ok: bool,
+    pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub hosts: Vec<SyncedHostResult>,
+}
+
+#[allow(dead_code)]
+impl ImmediateSyncSummary {
+    fn failed(skill: &str, err: impl std::fmt::Display) -> Self {
+        Self {
+            ok: false,
+            blocked: true,
+            error: Some(format!("{err}; retry with 'my-skills sync {skill}'")),
+            hosts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        if self.ok && !self.blocked {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+
+    pub(crate) fn print_text(&self, skill: &str) {
+        if let Some(error) = &self.error {
+            println!("  sync deferred: {error}");
+        }
+        for host in &self.hosts {
+            let pair = format!("{skill} -> {}", host.host);
+            match host.result.as_str() {
+                "created" | "updated" | "unchanged" => {
+                    let mode_suffix = host
+                        .mode
+                        .as_deref()
+                        .map(|m| format!(" ({m})"))
+                        .unwrap_or_default();
+                    println!("  {}: {pair}{mode_suffix}", host.result);
+                }
+                "blocked" => {
+                    println!("  BLOCKED: {pair}");
+                    if let Some(reason) = &host.reason {
+                        println!("    {reason}");
+                    }
+                    for action in &host.next_actions {
+                        println!("    hint: {}  # {}", action.command, action.summary);
+                    }
+                }
+                _ => {
+                    let reason = host.reason.as_deref().unwrap_or("failed");
+                    println!("  FAILED: {pair} ({reason})");
+                }
+            }
+        }
+    }
+}
+
+/// Immediately connect a newly created or imported skill across all enabled
+/// hosts after `EditLock` (and any prior `StateLock`) has been released.
+///
+/// Never writes to stdout so `new --json` and `import --json` always emit a
+/// single valid JSON document. Any post-registration error is captured inside
+/// `ImmediateSyncSummary` so the already-committed registration stays intact.
+#[allow(dead_code)]
+pub(crate) fn sync_registered_skill(
+    resolution: &root::RootResolution,
+    skill_name: &str,
+) -> ImmediateSyncSummary {
+    let _state_lock = match StateLock::acquire(&default_state_path()) {
+        Ok(lock) => lock,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    if let Err(err) = resolution.recheck_write() {
+        return ImmediateSyncSummary::failed(skill_name, err);
+    }
+    let manifest = match load_manifest(&resolution.root, &CliOverrides::default()) {
+        Ok(manifest) => manifest,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    let Some(skill) = manifest.skills.get(skill_name).filter(|s| s.enabled) else {
+        return ImmediateSyncSummary {
+            ok: true,
+            blocked: false,
+            error: None,
+            hosts: Vec::new(),
+        };
+    };
+    let hosts = match resolve_hosts(&manifest, None) {
+        Ok(hosts) => hosts,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    let mut state = match State::load(None) {
+        Ok(state) => state,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    let skills = [skill];
+    let scope = SyncScope {
+        skills: &skills,
+        hosts: &hosts,
+        include_orphans: false,
+        prune: false,
+    };
+    let mut items = match plan::plan_sync(&manifest, &state, &scope, None) {
+        Ok(items) => items,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    let shared = match plan::group_destinations(&manifest, &state, &mut items) {
+        Ok(shared) => shared,
+        Err(err) => return ImmediateSyncSummary::failed(skill_name, err),
+    };
+    if shared.incompatible {
+        return ImmediateSyncSummary {
+            ok: false,
+            blocked: true,
+            error: None,
+            hosts: items
+                .iter()
+                .map(|item| SyncedHostResult {
+                    host: item.host.clone(),
+                    action: item.action.label().to_ascii_lowercase(),
+                    result: "blocked".into(),
+                    mode: None,
+                    reason: Some(item.reason.clone()),
+                    next_actions: Vec::new(),
+                })
+                .collect(),
+        };
+    }
+    let mut prepared = PreparedPlan::new(&items).with_groups(shared.groups);
+    let checks = check_targets(&manifest, &skills, &hosts, &prepared, CheckScope::Wanted);
+    let validation = validate_selected(&checks, Some(&prepared));
+    if let Some(failed) = validation.iter().find(|check| !check.ok) {
+        return ImmediateSyncSummary::failed(skill_name, failed.errors.join("; "));
+    }
+    let fallback_checks = prepared.prepare_links();
+    let fallback_validation = validate_selected(&fallback_checks, None);
+    if let Some(failed) = fallback_validation.iter().find(|check| !check.ok) {
+        return ImmediateSyncSummary::failed(skill_name, failed.errors.join("; "));
+    }
+    remember_write_root(Some(resolution), &items);
+    let batch = apply_plan(prepared, &mut state, true, true);
+    let mut host_results = Vec::with_capacity(items.len());
+    for (item, res) in items.iter().zip(&batch.results) {
+        let status = match res.status {
+            ApplyStatus::Created => "created",
+            ApplyStatus::Updated => "updated",
+            ApplyStatus::Removed => "removed",
+            ApplyStatus::Unchanged => "unchanged",
+            ApplyStatus::Blocked => "blocked",
+            ApplyStatus::Failed => "failed",
+            ApplyStatus::Skipped => "skipped",
+        };
+        host_results.push(SyncedHostResult {
+            host: item.host.clone(),
+            action: item.action.label().to_ascii_lowercase(),
+            result: status.into(),
+            mode: res.mode.map(|m| mode_label(m).to_owned()),
+            reason: res
+                .error
+                .clone()
+                .or_else(|| item.action.is_block().then(|| item.reason.clone())),
+            next_actions: Vec::new(),
+        });
+    }
+    let blocked = batch
+        .results
+        .iter()
+        .any(|res| res.status == ApplyStatus::Blocked);
+    let ok = batch.succeeded();
+    ImmediateSyncSummary {
+        ok,
+        blocked,
+        error: None,
+        hosts: host_results,
+    }
+}
+
 fn sync_manifest_with_resolution(
     manifest: &Manifest,
     args: &SyncArgs,

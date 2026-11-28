@@ -629,7 +629,7 @@ fn create_new_skill(args: &NewArgs) -> Result<()> {
             &canonical_path,
             &new_skill_text(name, description),
             || {
-                edit::prepare_new_skill(&manifest_path, name, args.group.as_deref(), &hosts)?
+                edit::prepare_new_skill(&manifest_path, name, args.group.as_deref(), &hosts, false)?
                     .commit()
             },
         )?;

@@ -17,7 +17,7 @@ pub fn set_skill_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
 }
 
 pub fn register_skill(path: &Path, name: &str, enabled: bool, hosts: &[String]) -> Result<()> {
-    prepare_registration(path, name, enabled, hosts)?.commit()
+    prepare_registration(path, name, Some(enabled), hosts)?.commit()
 }
 
 /// Prepared edits retain the old bytes so a failed share can restore the
@@ -129,10 +129,15 @@ pub(crate) fn prepare_enabled(
 
 /// Return the chosen enabled state. A local overlay can affect the displayed
 /// state but isn't written back into the main manifest.
+///
+/// `enable`:
+/// - `Some(true)` / `Some(false)`: explicitly set `enabled` for new or existing skills.
+/// - `None`: register a new skill as `enabled = true`, or keep an existing section's
+///   `enabled` value unchanged (`current`).
 pub(crate) fn prepare_import(
     path: &Path,
     name: &str,
-    enable: bool,
+    enable: Option<bool>,
     current: bool,
     hosts: &[String],
     dry_run: bool,
@@ -144,16 +149,25 @@ pub(crate) fn prepare_import(
     } else {
         Some(EditLock::acquire(path)?)
     };
-    let mut enabled = enable;
+    let mut enabled = enable.unwrap_or(true);
     let edit = prepare_locked(path, lock, |lines| {
         if let Some((start, end)) = skill_section(lines, name) {
-            if !enable {
+            let Some(requested) = enable else {
                 enabled = current;
                 return Ok(false);
-            }
-            set_key(lines, start + 1, end, "enabled", "enabled = true".into());
+            };
+            enabled = requested;
+            set_key(
+                lines,
+                start + 1,
+                end,
+                "enabled",
+                format!("enabled = {requested}"),
+            );
         } else {
-            register(lines, name, enable, hosts)?;
+            let new_enabled = enable.unwrap_or(true);
+            enabled = new_enabled;
+            register(lines, name, Some(new_enabled), hosts)?;
         }
         Ok(true)
     })?;
@@ -163,7 +177,7 @@ pub(crate) fn prepare_import(
 pub(crate) fn prepare_registration(
     path: &Path,
     name: &str,
-    enabled: bool,
+    enabled: Option<bool>,
     hosts: &[String],
 ) -> Result<ManifestEdit> {
     let lock = EditLock::acquire(path)?;
@@ -173,7 +187,7 @@ pub(crate) fn prepare_registration(
 pub(crate) fn prepare_registration_locked(
     path: &Path,
     name: &str,
-    enabled: bool,
+    enabled: Option<bool>,
     hosts: &[String],
     lock: EditLock,
 ) -> Result<ManifestEdit> {
@@ -183,13 +197,14 @@ pub(crate) fn prepare_registration_locked(
     })
 }
 
-/// Register a brand-new skill as disabled. Unlike `register`, `group` and
+/// Register a brand-new skill. Unlike `register`, `group` and
 /// `hosts` are written only when given, and an existing section is refused.
 pub(crate) fn prepare_new_skill(
     path: &Path,
     name: &str,
     group: Option<&str>,
     hosts: &[String],
+    enabled: bool,
 ) -> Result<ManifestEdit> {
     // The caller holds the `EditLock` across the canonical write and any rollback.
     prepare_locked(path, None, |lines| {
@@ -207,7 +222,7 @@ pub(crate) fn prepare_new_skill(
             lines.push(String::new());
         }
         lines.push(format!("[skills.{name}]"));
-        lines.push("enabled = false".into());
+        lines.push(format!("enabled = {enabled}"));
         if let Some(group) = group {
             lines.push(format!("group = {}", toml_string(group)));
         }
@@ -222,26 +237,39 @@ pub(crate) fn prepare_new_skill(
     })
 }
 
-fn register(lines: &mut Vec<String>, name: &str, enabled: bool, hosts: &[String]) -> Result<()> {
+fn register(
+    lines: &mut Vec<String>,
+    name: &str,
+    enabled: Option<bool>,
+    hosts: &[String],
+) -> Result<()> {
     if let Some(error) = validate_name(name).first() {
         return Err(Error::Manifest(format!(
             "invalid skill name '{name}': {error}"
         )));
     }
-    let enabled = format!("enabled = {enabled}");
     let hosts = hosts
         .iter()
         .map(|host| toml_string(host))
         .collect::<Vec<_>>();
     let hosts = format!("hosts = [{}]", hosts.join(", "));
     if let Some((start, end)) = skill_section(lines, name) {
-        set_key(lines, start + 1, end, "enabled", enabled);
+        if let Some(enabled) = enabled {
+            set_key(
+                lines,
+                start + 1,
+                end,
+                "enabled",
+                format!("enabled = {enabled}"),
+            );
+        }
         // v0.4.1 reuses the original end, even when adding both keys.
         set_key(lines, start + 1, end, "hosts", hosts);
     } else {
         if lines.last().is_some_and(|line| !line.is_empty()) {
             lines.push(String::new());
         }
+        let enabled = format!("enabled = {}", enabled.unwrap_or(true));
         lines.extend([format!("[skills.{name}]"), enabled, hosts]);
     }
     Ok(())

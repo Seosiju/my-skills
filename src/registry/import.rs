@@ -328,14 +328,24 @@ pub(crate) fn import_path(
 ) -> Operation<ImportOutcome> {
     let manifest = load_manifest(&resolution.root, &CliOverrides::default())?;
     let staged = stage_import(&manifest, source, force, dry_run, false, false)?;
+    let main_manifest_path = manifest.root.join(MANIFEST_FILE);
+    let in_main = fs::read_to_string(&main_manifest_path)
+        .is_ok_and(|text| text.contains(&format!("[skills.{}]", staged.name)));
     let current = manifest
         .skills
         .get(&staged.name)
         .is_some_and(|skill| skill.enabled);
+    let requested = if enable {
+        Some(true)
+    } else if in_main {
+        None
+    } else {
+        Some(false)
+    };
     let (edit, enabled) = edit::prepare_import(
-        &manifest.root.join(MANIFEST_FILE),
+        &main_manifest_path,
         &staged.name,
-        enable,
+        requested,
         current,
         &enabled_hosts(&manifest),
         dry_run,
@@ -435,7 +445,7 @@ pub(crate) fn import_from_host(
         let edit = edit::prepare_registration_locked(
             &manifest_path,
             &staged.name,
-            enabled,
+            Some(enabled),
             &enabled_hosts(&manifest),
             edit_lock,
         )?;
