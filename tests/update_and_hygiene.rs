@@ -355,7 +355,7 @@ mod repo_skills_smoke {
 
         let bootstrap = cli_stdout(&mut by_env(), &["bootstrap", "--dry-run"]);
         assert!(
-            bootstrap.contains("would run: my-skills sync --yes --dry-run")
+            bootstrap.contains("would run: my-skills sync --dry-run")
                 && bootstrap.contains("  git hooks: skipped (not a Git repository)"),
             "{bootstrap}"
         );
