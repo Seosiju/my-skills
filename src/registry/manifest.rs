@@ -66,6 +66,14 @@ pub struct Skill {
     pub hosts: Vec<String>,
     pub source_type: String,
     pub source_revision: String,
+    pub source_hash: String,
+    /// Raw seed metadata from `my-skills.toml` (ignoring `my-skills.local.toml`)
+    /// so local overlays cannot forge a clean baseline or break seed idempotence.
+    pub main_source_type: String,
+    pub main_source_revision: String,
+    pub main_source_hash: String,
+    /// True when `my-skills.local.toml` sets `source_type`, `source_revision`, or `source_hash`.
+    pub has_local_seed_override: bool,
     /// Optional group used for catalog filtering and skill selection.
     pub group: Option<String>,
 }
@@ -350,12 +358,30 @@ fn resolve_skills(skill_values: Layers<'_>) -> BTreeMap<String, Skill> {
         .into_iter()
         .map(|name| {
             let values = skill_values.table(name);
+            let main_string = |key: &str| {
+                values
+                    .main
+                    .and_then(|table| table.get(key))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let has_local_seed_override = values.local.is_some_and(|table| {
+                ["source_type", "source_revision", "source_hash"]
+                    .iter()
+                    .any(|key| table.contains_key(*key))
+            });
             let skill = Skill {
                 name: name.into(),
                 enabled: values.boolean("enabled", true),
                 hosts: values.strings("hosts"),
                 source_type: values.string("source_type").unwrap_or_default().into(),
                 source_revision: values.string("source_revision").unwrap_or_default().into(),
+                source_hash: values.string("source_hash").unwrap_or_default().into(),
+                main_source_type: main_string("source_type"),
+                main_source_revision: main_string("source_revision"),
+                main_source_hash: main_string("source_hash"),
+                has_local_seed_override,
                 group: values.string("group").map(str::to_owned),
             };
             (name.into(), skill)

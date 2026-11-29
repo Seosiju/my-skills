@@ -15,8 +15,8 @@ A Korean walkthrough with diagrams of the whole system (glossary, disk layout, c
 
 | Path | Owns | Main entry points |
 | --- | --- | --- |
-| `src/cli.rs` | `clap` CLI definitions for the 15 subcommands, argument structs, migration hints for removed commands, and dispatch. | `Cli`, `Command`, `run` |
-| `src/commands/` | Per-command orchestration and output (`connect`, `inspect`, `registry`, `doctor`, `hooks`, `update`, `diff`, `first_run`). | `connect::{sync, bootstrap}`, `inspect::{validate, set_root, data_path}`, `registry::*`, `doctor::run`, `hooks::run`, `update::run`, `diff::run` |
+| `src/cli.rs` | `clap` CLI definitions for the 16 subcommands, argument structs, migration hints for removed commands, and dispatch. | `Cli`, `Command`, `run` |
+| `src/commands/` | Per-command orchestration and output (`connect`, `inspect`, `registry`, `doctor`, `hooks`, `seed`, `seed_update`, `update`, `diff`, `first_run`). | `connect::{sync, bootstrap}`, `inspect::{validate, set_root, data_path}`, `registry::*`, `doctor::run`, `hooks::run`, `seed::run`, `seed_update::run`, `update::run`, `diff::run` |
 | `src/commands/diff.rs` | Resolves a skill, uses `plan::status_of` for host status, and reports the live comparison without writing. | `diff::run` |
 | `src/registry/` | Canonical repo side: root lookup, manifest + local overlay loading, comment-preserving edits, catalog output, seed scaffolding, and `import` (directory and `--from <host>`). | `root::load_manifest_resolved`, `manifest::load_manifest`, `edit::prepare_*`, `catalog::rows`, `seeds::Scaffold`, `import::{import_path, import_from_host, plan_from_host}` |
 | `src/registry/manifest.rs` | Pure manifest model and skill/group selection (`select_names`). | `manifest::load_manifest`, `manifest::select_names` |

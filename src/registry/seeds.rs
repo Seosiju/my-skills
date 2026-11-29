@@ -1,18 +1,22 @@
 //! Build-time seed files and the v0.4.1 registry scaffold. Stream H.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use include_dir::File;
+use serde::Serialize;
 use tempfile::NamedTempFile;
+use walkdir::WalkDir;
 
 use crate::drive::hash;
+use crate::drive::ignore::{IGNORED_DIRS, is_ignored};
 use crate::drive::link::{EntryKind, entry_kind};
 use crate::registry::catalog::display_path;
 use crate::registry::edit::native_text;
-use crate::registry::manifest::MANIFEST_FILE;
+use crate::registry::manifest::{MANIFEST_FILE, Manifest, Skill};
 use crate::{
     Error, Result, drive::hosts, platform::paths, registry::import, registry::manifest,
     registry::root,
@@ -22,6 +26,52 @@ const SEED_SKILLS: [(&str, bool); 2] = [("cli-inventory", true), ("my-skills", t
 const SEED_HOSTS: &str = r#"["claude", "codex", "agy"]"#;
 // Record the package version that supplied the embedded seeds.
 const SEED_REVISION: &str = env!("CARGO_PKG_VERSION");
+
+/// Explicit `source_hash` marker written by `my-skills seed update --keep-local`
+/// so future upgrades never silently overwrite a deliberately kept seed even if
+/// its bytes match a historical clean seed hash.
+pub(crate) const KEEP_LOCAL_MARKER: &str = "keep-local";
+
+/// Verified LF-normalized hashes of unmodified built-in seeds shipped in
+/// v1.4.0..=v1.5.3 (prior to `source_hash` tracking in v1.5.4). Registries
+/// seeded by the Python v0.4.x line are deliberately treated as unverified.
+const KNOWN_CLEAN_SEED_HASHES: &[(&str, &str)] = &[
+    // v1.4.0, v1.4.1, v1.4.2, v1.5.0
+    (
+        "cli-inventory",
+        "sha256:ae5d0c4ad1e5dd3bca51a10e46523e8eb3e14052bc373b5151fd31caa9bd6662",
+    ),
+    // v1.4.0
+    (
+        "my-skills",
+        "sha256:283f4825b0367aa7e37d9299f005444f731935cb42e0f37fad2f7c5b3a52df4e",
+    ),
+    // v1.4.1, v1.4.2
+    (
+        "my-skills",
+        "sha256:032f22fd9e51b80339458cfbf1bd72b3b52e36bca082a32e897242adf4091ad3",
+    ),
+    // v1.5.0, v1.5.1
+    (
+        "my-skills",
+        "sha256:b79647368e10c4e5cc5d4afcacb8d59928d925b24179eb7652c841a0ba934e17",
+    ),
+    // v1.5.1, v1.5.2, v1.5.3
+    (
+        "cli-inventory",
+        "sha256:8f95a66c3bc3e35d755431082fb7692ce6e555100b9e106f2e47bb5038b5c250",
+    ),
+    // v1.5.2
+    (
+        "my-skills",
+        "sha256:ab0200e0d2e869caa8bbde3445282daf20c9f882f652831bcc129a60e34931f7",
+    ),
+    // v1.5.3
+    (
+        "my-skills",
+        "sha256:e6f91bbfee317e96900cdb477c496f295c76bd72006fb79f601ee4311561db35",
+    ),
+];
 
 macro_rules! seed_file {
     ($path:literal) => {
@@ -48,20 +98,390 @@ pub(crate) fn is_builtin_seed(name: &str) -> bool {
     SEED_SKILLS.iter().any(|(seed, _)| *seed == name)
 }
 
+pub(crate) fn is_registered_builtin_seed(skill: &Skill) -> bool {
+    is_builtin_seed(&skill.name)
+        && (skill.main_source_type.is_empty() || skill.main_source_type == "builtin-seed")
+}
+
+pub(crate) fn is_keep_local(source_hash: &str) -> bool {
+    source_hash == KEEP_LOCAL_MARKER
+        || source_hash
+            .strip_prefix(KEEP_LOCAL_MARKER)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+pub(crate) fn is_known_clean_hash(name: &str, hash: &str) -> bool {
+    KNOWN_CLEAN_SEED_HASHES
+        .iter()
+        .any(|(seed, known)| *seed == name && *known == hash)
+}
+
 pub(crate) fn bundled_revision() -> &'static str {
     SEED_REVISION
+}
+
+pub(crate) fn bundled_entries(name: &str) -> Vec<(&'static str, &'static [u8])> {
+    if !is_builtin_seed(name) {
+        return Vec::new();
+    }
+    let prefix = format!("{name}/");
+    SEED_FILES
+        .iter()
+        .filter_map(|file| {
+            let path = file.path().to_str().expect("embedded seed path is UTF-8");
+            path.strip_prefix(&prefix)
+                .map(|relative| (relative, file.contents()))
+        })
+        .collect()
 }
 
 pub(crate) fn embedded_seed_hash(name: &str) -> Option<String> {
     if !is_builtin_seed(name) {
         return None;
     }
-    let prefix = format!("{name}/");
-    Some(hash::hash_entries(SEED_FILES.iter().filter_map(|file| {
-        let path = file.path().to_str().expect("embedded seed path is UTF-8");
-        path.strip_prefix(&prefix)
-            .map(|relative| (relative, file.contents()))
-    })))
+    Some(hash::hash_entries(bundled_entries(name)))
+}
+
+pub(crate) fn write_seed_to_dir(name: &str, dir: &Path) -> Result<()> {
+    for (relative, contents) in bundled_entries(name) {
+        let path = dir.join(relative);
+        let parent = path.parent().expect("seed files have a parent");
+        fs::create_dir_all(parent).map_err(|err| Error::io(parent, err))?;
+        fs::write(&path, contents).map_err(|err| Error::io(&path, err))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SeedFreshness {
+    Current,
+    Outdated,
+    Customized,
+    Missing,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SeedStatus {
+    pub skill: String,
+    pub status: SeedFreshness,
+    pub installed_revision: Option<String>,
+    pub bundled_revision: &'static str,
+    pub installed_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_hash_lf: Option<String>,
+    pub bundled_hash: String,
+    pub locally_modified: Option<bool>,
+    pub can_update_cleanly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Entries inside a seed directory that `hash_directory` does not cover
+/// (symlinks, nested `.git`, non-benign ignored dirs like `.omc`, non-regular
+/// files, or unexpected empty directories). Benign OS/runtime caches
+/// (`.DS_Store` and regular `*.pyc`/`*.pyo` files directly inside `__pycache__`)
+/// are excluded.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct UntrackedEntries {
+    pub has_nested_git: bool,
+    pub paths: Vec<String>,
+}
+
+impl UntrackedEntries {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_nested_git && self.paths.is_empty()
+    }
+}
+
+fn is_git_entry_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
+fn is_non_benign_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        n != "__pycache__" && !n.eq_ignore_ascii_case(".git") && IGNORED_DIRS.contains(&n)
+    })
+}
+
+fn has_non_benign_ignored_ancestor(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|component| match component {
+            std::path::Component::Normal(part) => is_non_benign_ignored_dir_name(part),
+            _ => false,
+        })
+    })
+}
+
+fn has_pycache_ancestor(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|component| match component {
+            std::path::Component::Normal(part) => part == "__pycache__",
+            _ => false,
+        })
+    })
+}
+
+fn is_benign_cache_file(rel: &Path) -> bool {
+    let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == ".DS_Store" {
+        return true;
+    }
+    let directly_in_pycache = rel
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|dir| dir == "__pycache__");
+    directly_in_pycache && (name.ends_with(".pyc") || name.ends_with(".pyo"))
+}
+
+pub(crate) fn find_untracked_entries(root: &Path, skill_name: &str) -> Result<UntrackedEntries> {
+    let mut allowed_dirs = BTreeSet::new();
+    for (relative, _) in bundled_entries(skill_name) {
+        let mut cursor = Path::new(relative).parent();
+        while let Some(dir) = cursor.filter(|d| !d.as_os_str().is_empty()) {
+            allowed_dirs.insert(dir.to_string_lossy().replace('\\', "/"));
+            cursor = dir.parent();
+        }
+    }
+
+    let mut result = UntrackedEntries::default();
+    let mut iter = WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter();
+    while let Some(entry) = iter.next() {
+        let entry = entry.map_err(|err| {
+            let path = err.path().unwrap_or(root).to_path_buf();
+            let source = err
+                .into_io_error()
+                .unwrap_or_else(|| io::Error::other("filesystem loop while walking directory"));
+            Error::io(path, source)
+        })?;
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .expect("walkdir entry is under root");
+        let rel_str = rel
+            .to_str()
+            .map(|text| {
+                if MAIN_SEPARATOR == '/' {
+                    text.to_owned()
+                } else {
+                    text.replace(MAIN_SEPARATOR, "/")
+                }
+            })
+            .unwrap_or_else(|| rel.to_string_lossy().into_owned());
+        let file_type = entry.file_type();
+        let name = entry.file_name();
+
+        if is_git_entry_name(name) {
+            result.has_nested_git = true;
+            result.paths.push(rel_str);
+            if file_type.is_dir() {
+                iter.skip_current_dir();
+            }
+            continue;
+        }
+        // Inside an already-recorded non-benign ignored dir (e.g. `.omc`), keep
+        // descending only to catch nested `.git` metadata above.
+        if has_non_benign_ignored_ancestor(rel) {
+            continue;
+        }
+        if file_type.is_symlink() {
+            result.paths.push(rel_str);
+            continue;
+        }
+        if file_type.is_dir() {
+            if name == "__pycache__" {
+                if has_pycache_ancestor(rel) {
+                    result.paths.push(rel_str);
+                }
+                // Always descend into `__pycache__` to inspect for `.git`,
+                // symlinks, or non-bytecode files.
+                continue;
+            }
+            if is_non_benign_ignored_dir_name(name) {
+                result.paths.push(rel_str);
+                // Do not prune: scan inside for nested `.git`.
+                continue;
+            }
+            if has_pycache_ancestor(rel) {
+                result.paths.push(rel_str);
+                continue;
+            }
+            // Empty directories not expected by the bundled seed layout are untracked.
+            if !allowed_dirs.contains(&rel_str)
+                && fs::read_dir(entry.path())
+                    .map_err(|err| Error::io(entry.path(), err))?
+                    .next()
+                    .is_none()
+            {
+                result.paths.push(rel_str);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            result.paths.push(rel_str);
+            continue;
+        }
+        if is_ignored(rel) && !is_benign_cache_file(rel) {
+            result.paths.push(rel_str);
+        }
+    }
+    result.paths.sort();
+    result.paths.dedup();
+    Ok(result)
+}
+
+pub(crate) fn inspect_seeds(manifest: &Manifest) -> Vec<SeedStatus> {
+    manifest
+        .skills
+        .values()
+        .filter(|skill| is_registered_builtin_seed(skill))
+        .filter_map(|skill| inspect_seed(manifest, skill))
+        .collect()
+}
+
+pub(crate) fn inspect_seed(manifest: &Manifest, skill: &Skill) -> Option<SeedStatus> {
+    let bundled_hash = embedded_seed_hash(&skill.name)?;
+    let installed_revision =
+        (!skill.main_source_revision.is_empty()).then(|| skill.main_source_revision.clone());
+    let bundled_revision = bundled_revision();
+    let mut report = SeedStatus {
+        skill: skill.name.clone(),
+        status: SeedFreshness::Missing,
+        installed_revision,
+        bundled_revision,
+        installed_hash: None,
+        installed_hash_lf: None,
+        bundled_hash,
+        locally_modified: None,
+        can_update_cleanly: false,
+        error: None,
+    };
+    let skill_dir = manifest.skill_dir(&skill.name);
+    let (resolved, is_symlink) = match entry_kind(&skill_dir) {
+        Ok(EntryKind::Missing | EntryKind::File) => return Some(report),
+        Ok(EntryKind::Dir) => (skill_dir, false),
+        Ok(EntryKind::Link(_)) => match fs::canonicalize(&skill_dir) {
+            Ok(resolved) if resolved.is_dir() => (resolved, true),
+            _ => return Some(report),
+        },
+        Err(err) => return Some(report.with_error(&err)),
+    };
+    let raw_hash = match hash::hash_directory(&resolved) {
+        Ok(raw_hash) => raw_hash,
+        Err(err) => return Some(report.with_error(&err)),
+    };
+    let lf_hash = if raw_hash == report.bundled_hash {
+        raw_hash.clone()
+    } else {
+        match hash::hash_directory_lf(&resolved) {
+            Ok(lf_hash) => lf_hash,
+            Err(err) => return Some(report.with_error(&err)),
+        }
+    };
+    let lf_differs = lf_hash != raw_hash;
+    if raw_hash == report.bundled_hash || lf_hash == report.bundled_hash {
+        report.status = SeedFreshness::Current;
+        report.installed_hash = Some(lf_hash.clone());
+        report.installed_hash_lf = lf_differs.then_some(lf_hash);
+        report.locally_modified = Some(false);
+        return Some(report);
+    }
+
+    report.installed_hash = Some(raw_hash.clone());
+    report.installed_hash_lf = lf_differs.then(|| lf_hash.clone());
+
+    if is_keep_local(&skill.main_source_hash) {
+        report.locally_modified = Some(true);
+        report.status = if report.installed_revision.as_deref() == Some(bundled_revision) {
+            SeedFreshness::Customized
+        } else {
+            SeedFreshness::Outdated
+        };
+        return Some(report);
+    }
+
+    let recorded = (!skill.main_source_hash.is_empty()).then_some(skill.main_source_hash.as_str());
+    let matches_recorded = recorded.is_some_and(|h| h == raw_hash || h == lf_hash);
+    let matches_known_clean =
+        is_known_clean_hash(&skill.name, &raw_hash) || is_known_clean_hash(&skill.name, &lf_hash);
+    if matches_recorded || matches_known_clean {
+        let untracked = match find_untracked_entries(&resolved, &skill.name) {
+            Ok(untracked) => untracked,
+            Err(err) => return Some(report.with_error(&err)),
+        };
+        report.status = SeedFreshness::Outdated;
+        report.locally_modified = Some(false);
+        report.can_update_cleanly =
+            !is_symlink && untracked.is_empty() && !skill.has_local_seed_override;
+        return Some(report);
+    }
+
+    if report.installed_revision.as_deref() == Some(bundled_revision) {
+        report.status = SeedFreshness::Customized;
+        report.locally_modified = Some(true);
+    } else {
+        report.status = SeedFreshness::Outdated;
+        report.locally_modified = recorded.map(|_| true);
+    }
+    Some(report)
+}
+
+impl SeedStatus {
+    fn with_error(mut self, err: &Error) -> Self {
+        self.status = SeedFreshness::Error;
+        self.error = Some(err.to_string());
+        self
+    }
+
+    pub(crate) fn print_line(&self) {
+        let bundled = self.bundled_revision;
+        let status = match self.status {
+            SeedFreshness::Current => format!("current ({bundled})"),
+            SeedFreshness::Outdated => match &self.installed_revision {
+                Some(rev) => {
+                    format!("outdated (installed at {rev}; differs from bundled {bundled})")
+                }
+                None => format!("outdated (differs from bundled {bundled})"),
+            },
+            SeedFreshness::Customized => format!("customized ({bundled}; edited locally)"),
+            SeedFreshness::Missing => "missing (expected directory under skills/)".into(),
+            SeedFreshness::Error => {
+                format!("error ({})", self.error.as_deref().unwrap_or_default())
+            }
+        };
+        println!("  {:13}  {status}", self.skill);
+    }
+}
+
+pub(crate) fn print_seed_section(seeds: &[SeedStatus], leading_blank: bool, include_hint: bool) {
+    if leading_blank {
+        println!("\nSeeds:");
+    } else {
+        println!("Seeds:");
+    }
+    for seed in seeds {
+        seed.print_line();
+    }
+    if include_hint
+        && seeds.iter().any(|seed| {
+            matches!(
+                seed.status,
+                SeedFreshness::Outdated | SeedFreshness::Missing
+            )
+        })
+    {
+        println!(
+            "  hint: run 'my-skills seed diff <skill> --patch' or 'my-skills seed update --dry-run'"
+        );
+    }
 }
 
 const DEFAULT_REGISTRY: &str = "~/my-agent-skills";
@@ -306,9 +726,10 @@ fn scaffold_manifest(with_defaults: bool) -> String {
     let mut text = MANIFEST.to_owned();
     if with_defaults {
         for (name, enabled) in SEED_SKILLS {
+            let source_hash = embedded_seed_hash(name).expect("built-in seed has an embedded hash");
             write!(
                 text,
-                "\n[skills.{name}]\nenabled = {enabled}\nhosts = {SEED_HOSTS}\nsource_type = \"builtin-seed\"\nsource_revision = \"{SEED_REVISION}\"\n"
+                "\n[skills.{name}]\nenabled = {enabled}\nhosts = {SEED_HOSTS}\nsource_type = \"builtin-seed\"\nsource_revision = \"{SEED_REVISION}\"\nsource_hash = \"{source_hash}\"\n"
             )
             .unwrap();
         }
@@ -417,6 +838,23 @@ mod tests {
                 hash::hash_directory(&dir.path().join(name)).unwrap(),
                 embedded_seed_hash(name).unwrap(),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_clean_seed_hashes_are_well_formed() {
+        assert!(!KNOWN_CLEAN_SEED_HASHES.is_empty());
+        for (name, digest) in KNOWN_CLEAN_SEED_HASHES {
+            assert!(is_builtin_seed(name), "unknown seed in table: {name}");
+            let hex = digest
+                .strip_prefix("sha256:")
+                .expect("known clean hash must start with sha256:");
+            assert_eq!(hex.len(), 64, "digest length for {name}: {digest}");
+            assert!(
+                hex.bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "digest must be lowercase hex for {name}: {digest}"
             );
         }
     }

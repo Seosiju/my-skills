@@ -12,6 +12,8 @@ pub mod first_run; // first-run guidance
 pub mod hooks; // git hooks install/uninstall/status/run
 pub mod inspect; // validate, set-root, data-path
 pub mod registry; // init-registry, skills, enable, disable, import, new
+pub mod seed; // seed status, seed diff, dispatch to seed_update
+pub(crate) mod seed_update; // seed update (atomic refresh & rollback)
 pub mod update; // self-update
 
 /// Print a configuration error to stderr and, for JSON invocations, stdout.
@@ -57,6 +59,15 @@ fn config_error_details(message: &str) -> (&'static str, Option<&'static str>) {
                 "Run from the active registry, pass --root <path>, or switch with my-skills set-root.",
             ),
         ),
+        m if m.starts_with("skill '")
+            && (m.ends_with("' is not a built-in seed")
+                || m.ends_with("' is not a registered built-in seed")) =>
+        {
+            (
+                "usage",
+                Some("Built-in seeds are: cli-inventory, my-skills."),
+            )
+        }
         m if m.starts_with("unknown skill: ") || m.starts_with("unknown skill(s): ") => {
             ("unknown_skill", None)
         }

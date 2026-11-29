@@ -101,6 +101,9 @@ my-skills sync
 Add `--dry-run` to see what a command would do without changing anything.
 When a host folder has local edits or an unmanaged conflict, `sync` stops and
 prints the next commands to inspect or resolve it.
+After `my-skills update`, inspect or safely refresh built-in starter skills
+with `my-skills seed status` or `my-skills seed update --dry-run` (customized
+seeds are never overwritten automatically).
 
 Registry owners are responsible for skill security. Use dedicated tools such as gitleaks or GitHub secret scanning to check for exposed credentials.
 

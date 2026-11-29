@@ -97,6 +97,9 @@ my-skills sync
 
 명령에 `--dry-run`을 붙이면 아무것도 바꾸지 않고 무엇을 할지만 보여 줍니다.
 호스트 폴더에 로컬 수정이나 충돌이 있으면 `sync`가 멈추고 확인·해결 명령을 안내합니다.
+`my-skills update` 이후에는 `my-skills seed status`나 `my-skills seed update --dry-run`으로
+기본 스타터 스킬의 변경 사항을 확인하고 안전하게 갱신할 수 있습니다(직접 수정한 시드는
+자동으로 덮어쓰지 않습니다).
 
 스킬 보안은 레지스트리 소유자의 몫입니다. 자격 증명 유출을 점검하려면 gitleaks나 GitHub secret scanning 같은 전용 도구를 사용하세요.
 

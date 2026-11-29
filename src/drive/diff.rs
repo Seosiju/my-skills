@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
@@ -8,7 +8,7 @@ use serde::Serialize;
 use similar::TextDiff;
 use walkdir::WalkDir;
 
-use crate::drive::hash::{hash_directory, hash_file};
+use crate::drive::hash::{hash_bytes_lf, hash_directory, hash_file};
 use crate::drive::ignore::{IGNORED_DIRS, is_ignored};
 use crate::drive::link::{self, EntryKind};
 use crate::drive::plan::Status;
@@ -31,8 +31,13 @@ impl FileChanges {
     }
 }
 
-struct FileEntry {
-    path: PathBuf,
+enum FileSource<'a> {
+    Disk(PathBuf),
+    Bundled(&'a [u8]),
+}
+
+struct FileEntry<'a> {
+    source: FileSource<'a>,
     hash: String,
 }
 
@@ -44,13 +49,52 @@ pub fn compare(
     include_patch: bool,
 ) -> Result<(FileChanges, Option<String>)> {
     let source = if canonical.is_dir() {
-        inventory(canonical)?
+        inventory(canonical, hash_file)?
     } else {
         BTreeMap::new()
     };
-    let dest = inventory(installed)?;
+    let dest = inventory(installed, hash_file)?;
+    compare_inventories(&source, &dest, include_patch, false)
+}
+
+/// Compare registry files (a/) with bundled seed files (b/), ignoring CRLF
+/// versus LF differences in file contents and unified patches.
+pub fn compare_entries_lf<'a>(
+    canonical: &Path,
+    bundled: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    include_patch: bool,
+) -> Result<(FileChanges, Option<String>)> {
+    let source = if canonical.is_dir() {
+        inventory(canonical, |path| {
+            let bytes = fs::read(path).map_err(|err| Error::io(path, err))?;
+            Ok(hash_bytes_lf(&bytes))
+        })?
+    } else {
+        BTreeMap::new()
+    };
+    let dest = bundled
+        .into_iter()
+        .map(|(name, bytes)| {
+            (
+                name.to_owned(),
+                FileEntry {
+                    source: FileSource::Bundled(bytes),
+                    hash: hash_bytes_lf(bytes),
+                },
+            )
+        })
+        .collect();
+    compare_inventories(&source, &dest, include_patch, true)
+}
+
+fn compare_inventories(
+    source: &BTreeMap<String, FileEntry<'_>>,
+    dest: &BTreeMap<String, FileEntry<'_>>,
+    include_patch: bool,
+    normalize_lf: bool,
+) -> Result<(FileChanges, Option<String>)> {
     let mut changes = FileChanges::default();
-    for (name, entry) in &source {
+    for (name, entry) in source {
         match dest.get(name) {
             None => changes.removed.push(name.clone()),
             Some(other) if entry.hash != other.hash => changes.modified.push(name.clone()),
@@ -71,7 +115,13 @@ pub fn compare(
             .chain(&changes.removed)
             .chain(&changes.modified)
         {
-            append_patch(&mut patch, name, source.get(name), dest.get(name))?;
+            append_patch(
+                &mut patch,
+                name,
+                source.get(name),
+                dest.get(name),
+                normalize_lf,
+            )?;
         }
         Some(patch)
     } else {
@@ -112,7 +162,10 @@ pub(crate) fn recorded_status(
     })
 }
 
-fn inventory(root: &Path) -> Result<BTreeMap<String, FileEntry>> {
+fn inventory(
+    root: &Path,
+    file_hash: impl Fn(&Path) -> Result<String>,
+) -> Result<BTreeMap<String, FileEntry<'static>>> {
     // As in hash_directory, ignore a named directory's entire subtree, but
     // keep walking a real directory named after an ignored file.
     let entries = WalkDir::new(root)
@@ -146,8 +199,14 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, FileEntry>> {
         })?;
         let name = name.replace(MAIN_SEPARATOR, "/");
         let path = entry.into_path();
-        let hash = hash_file(&path)?;
-        files.insert(name, FileEntry { path, hash });
+        let hash = file_hash(&path)?;
+        files.insert(
+            name,
+            FileEntry {
+                source: FileSource::Disk(path),
+                hash,
+            },
+        );
     }
     Ok(files)
 }
@@ -159,21 +218,33 @@ enum PatchContents {
 }
 
 impl PatchContents {
-    fn read(file: Option<&FileEntry>) -> Result<Self> {
+    fn read(file: Option<&FileEntry<'_>>, normalize_lf: bool) -> Result<Self> {
         let Some(file) = file else {
             return Ok(Self::Text(String::new()));
         };
-        let path = &file.path;
-        let mut bytes = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(MAX_PATCH_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|error| Error::io(path, error))?;
+        let bytes = match &file.source {
+            FileSource::Disk(path) => {
+                let mut bytes = Vec::new();
+                File::open(path)
+                    .and_then(|file| file.take(MAX_PATCH_BYTES + 1).read_to_end(&mut bytes))
+                    .map_err(|error| Error::io(path, error))?;
+                bytes
+            }
+            FileSource::Bundled(bytes) if bytes.len() as u64 > MAX_PATCH_BYTES => {
+                return Ok(Self::Large);
+            }
+            FileSource::Bundled(bytes) => bytes.to_vec(),
+        };
         Ok(if bytes.len() as u64 > MAX_PATCH_BYTES {
             Self::Large
         } else if bytes.contains(&0) {
             Self::Binary
         } else {
-            String::from_utf8(bytes).map_or(Self::Binary, Self::Text)
+            match String::from_utf8(bytes) {
+                Ok(text) if normalize_lf => Self::Text(text.replace("\r\n", "\n")),
+                Ok(text) => Self::Text(text),
+                Err(_) => Self::Binary,
+            }
         })
     }
 }
@@ -181,11 +252,12 @@ impl PatchContents {
 fn append_patch(
     patch: &mut String,
     name: &str,
-    source: Option<&FileEntry>,
-    dest: Option<&FileEntry>,
+    source: Option<&FileEntry<'_>>,
+    dest: Option<&FileEntry<'_>>,
+    normalize_lf: bool,
 ) -> Result<()> {
-    let before = PatchContents::read(source)?;
-    let after = PatchContents::read(dest)?;
+    let before = PatchContents::read(source, normalize_lf)?;
+    let after = PatchContents::read(dest, normalize_lf)?;
     let note = match (before, after) {
         (PatchContents::Large, _) | (_, PatchContents::Large) => "file exceeds 1 MiB",
         (PatchContents::Binary, _) | (_, PatchContents::Binary) => "binary file",
