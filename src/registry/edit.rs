@@ -237,6 +237,68 @@ pub(crate) fn prepare_new_skill(
     })
 }
 
+#[allow(dead_code)]
+pub(crate) struct SeedMetadataUpdate<'a> {
+    pub skill: &'a str,
+    pub revision: &'a str,
+    /// `Some(hash)` sets `source_hash = "<hash>"`; `None` removes any existing `source_hash` key.
+    pub source_hash: Option<&'a str>,
+}
+
+/// Prepare a comment-preserving update of `source_type`, `source_revision`, and
+/// `source_hash` for one or more skills in `my-skills.toml`. Pure (takes no lock):
+/// callers acquire `EditLock` for real writes and may also invoke this unlocked
+/// during `--dry-run` / planning to verify the manifest sections are editable.
+#[allow(dead_code)]
+pub(crate) fn prepare_seed_metadata_locked(
+    path: &Path,
+    updates: &[SeedMetadataUpdate<'_>],
+) -> Result<ManifestEdit> {
+    prepare_locked(path, None, |lines| {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        for update in updates {
+            let (start, end) = skill_section(lines, update.skill).ok_or_else(|| {
+                Error::Manifest(format!(
+                    "manifest section [skills.{}] could not be edited in {}",
+                    update.skill,
+                    path.display()
+                ))
+            })?;
+            set_key_in_section(
+                lines,
+                start + 1,
+                end,
+                "source_type",
+                format!("source_type = {}", toml_string("builtin-seed")),
+            );
+            let (start, end) =
+                skill_section(lines, update.skill).expect("skill section still exists");
+            set_key_in_section(
+                lines,
+                start + 1,
+                end,
+                "source_revision",
+                format!("source_revision = {}", toml_string(update.revision)),
+            );
+            let (start, end) =
+                skill_section(lines, update.skill).expect("skill section still exists");
+            match update.source_hash {
+                Some(hash) => set_key_in_section(
+                    lines,
+                    start + 1,
+                    end,
+                    "source_hash",
+                    format!("source_hash = {}", toml_string(hash)),
+                ),
+                None => remove_key(lines, start + 1, end, "source_hash"),
+            }
+        }
+        Ok(true)
+    })
+}
+
 fn register(
     lines: &mut Vec<String>,
     name: &str,
@@ -348,6 +410,42 @@ fn set_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: 
         *line = value;
     } else {
         lines.insert(end, value);
+    }
+}
+
+/// Like `set_key`, but when adding a new key, inserts it immediately after the
+/// last non-blank, non-comment line of the section so trailing blank lines and
+/// comments belonging to the next section stay untouched.
+#[allow(dead_code)]
+fn set_key_in_section(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: String) {
+    let is_key = |line: &String| {
+        line.trim_start_matches(python_whitespace)
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
+    };
+    if let Some(line) = lines[start..end].iter_mut().find(|line| is_key(line)) {
+        *line = value;
+        return;
+    }
+    let insert_at = lines[start..end]
+        .iter()
+        .rposition(|line| {
+            let trimmed = line.trim_matches(python_whitespace);
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .map_or(start, |offset| start + offset + 1);
+    lines.insert(insert_at, value);
+}
+
+#[allow(dead_code)]
+fn remove_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str) {
+    let is_key = |line: &String| {
+        line.trim_start_matches(python_whitespace)
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
+    };
+    if let Some(offset) = lines[start..end].iter().position(is_key) {
+        lines.remove(start + offset);
     }
 }
 

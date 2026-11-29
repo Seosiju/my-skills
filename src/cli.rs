@@ -1,9 +1,9 @@
 //! Command-line surface. Owned by the integrator.
 //!
-//! v1.5.0 surface (15 subcommands): `init-registry`, `bootstrap`, `set-root`,
+//! v1.5.4 surface (16 subcommands): `init-registry`, `bootstrap`, `set-root`,
 //! `update`, `sync`, `skills`, `enable`, `disable`, `new`, `import`,
-//! `validate`, `diff`, `doctor`, `hooks`, and `data-path`. Each command's
-//! handler lives in `crate::commands`.
+//! `validate`, `diff`, `doctor`, `hooks`, `seed`, and `data-path`. Each
+//! command's handler lives in `crate::commands`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -96,6 +96,8 @@ pub enum Command {
     DataPath(DataPathArgs),
     /// Install, remove, or inspect the registry's git hooks
     Hooks(HooksArgs),
+    /// Inspect, compare, or safely update built-in seed skills in your registry
+    Seed(SeedArgs),
     /// Show how a host connection differs from its canonical skill (read-only)
     Diff(DiffArgs),
     /// Create a skill in skills/<name>/, register it enabled, and connect it
@@ -417,6 +419,62 @@ pub struct HooksRunArgs {
     pub git_args: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct SeedArgs {
+    #[command(subcommand)]
+    pub action: SeedAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SeedAction {
+    /// Show freshness of registered built-in seed skills (read-only)
+    Status(SeedStatusArgs),
+    /// Compare a registered built-in seed against the CLI's bundled copy (read-only)
+    Diff(SeedDiffArgs),
+    /// Safely update built-in seed skills in your registry
+    Update(SeedUpdateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SeedStatusArgs {
+    /// Machine-readable output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SeedDiffArgs {
+    /// Registered built-in seed skill to compare (cli-inventory or my-skills)
+    pub skill: String,
+    /// Also print a unified diff for changed text files
+    #[arg(long)]
+    pub patch: bool,
+    /// Machine-readable output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SeedUpdateArgs {
+    /// Built-in seed skill names to update (default: all registered built-in seeds)
+    pub skills: Vec<String>,
+    /// Overwrite customized or unverified built-in seeds (default: all registered built-in seeds if none named)
+    #[arg(long, conflicts_with = "keep_local")]
+    pub force: bool,
+    /// Keep local seed files as-is and mark them reviewed for the current CLI version
+    #[arg(long, conflicts_with_all = ["force", "no_sync"])]
+    pub keep_local: bool,
+    /// Update canonical seeds without immediately syncing copy-mode hosts (ignored with --dry-run)
+    #[arg(long, conflicts_with = "keep_local")]
+    pub no_sync: bool,
+    /// Show what would change; write nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Machine-readable output
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// `set-root` and `init-registry` take the registry path as their argument;
 /// `--root` never saves anything, so the two cannot be combined.
 pub const ROOT_WITH_SET_ROOT: &str = "--root cannot be combined with set-root or init-registry; pass the registry path as their argument";
@@ -482,6 +540,11 @@ impl Command {
             Command::Import(args) => args.json,
             Command::Diff(args) => args.json,
             Command::New(args) => args.json,
+            Command::Seed(args) => match &args.action {
+                SeedAction::Status(args) => args.json,
+                SeedAction::Diff(args) => args.json,
+                SeedAction::Update(args) => args.json,
+            },
             _ => false,
         }
     }
@@ -524,6 +587,7 @@ pub fn run(cli: Cli) -> ExitCode {
         Command::Import(args) => commands::registry::import(&args),
         Command::DataPath(args) => commands::inspect::data_path(&args),
         Command::Hooks(args) => commands::hooks::run(&args),
+        Command::Seed(args) => commands::seed::run(&args),
         Command::Diff(args) => commands::diff::run(&args),
         Command::New(args) => commands::registry::new_skill(&args),
     }

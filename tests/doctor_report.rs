@@ -135,6 +135,8 @@ mod doctor_report {
                     "bundled_revision": bundled,
                     "installed_hash": installed_hash,
                     "bundled_hash": bundled_hash,
+                    "locally_modified": if status == "customized" { json!(true) } else { json!(null) },
+                    "can_update_cleanly": false,
                 })
             );
             let result = fixture

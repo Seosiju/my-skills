@@ -64,6 +64,14 @@ mod registry_init {
                 row["source_revision"].as_str(),
                 Some(env!("CARGO_PKG_VERSION"))
             );
+            assert_eq!(
+                row["source_hash"].as_str(),
+                Some(
+                    my_skills::drive::hash::hash_directory(&fixture.canonical(name))
+                        .unwrap()
+                        .as_str()
+                )
+            );
         }
     }
 
@@ -85,6 +93,8 @@ mod registry_init {
                 "bundled_revision": env!("CARGO_PKG_VERSION"),
                 "installed_hash": hash,
                 "bundled_hash": hash,
+                "locally_modified": false,
+                "can_update_cleanly": false,
             })
         });
         assert_eq!(report["seeds"].as_array().unwrap(), &expected);
