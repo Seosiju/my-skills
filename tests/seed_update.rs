@@ -490,17 +490,18 @@ mod blocking {
         fs::create_dir_all(dir.join(".omc")).unwrap();
         fs::write(dir.join(".omc/notes.md"), "notes").unwrap();
         fs::create_dir_all(dir.join("empty")).unwrap();
-        let mut expected = vec![".omc", "empty"];
         #[cfg(unix)]
-        {
+        let expected = {
             fs::write(env.fixture.root.join("outside/notes.md"), "outside").unwrap();
             std::os::unix::fs::symlink(
                 env.fixture.root.join("outside/notes.md"),
                 dir.join("link.md"),
             )
             .unwrap();
-            expected.push("link.md");
-        }
+            vec![".omc", "empty", "link.md"]
+        };
+        #[cfg(not(unix))]
+        let expected = vec![".omc", "empty"];
         env.manifest(&[
             env.current("cli-inventory"),
             section("my-skills", true, Some("1.4.0"), Some(&old)),
