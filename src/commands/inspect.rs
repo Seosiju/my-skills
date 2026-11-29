@@ -20,7 +20,15 @@ fn skill_dirs(manifest: &Manifest) -> Vec<PathBuf> {
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with(crate::commands::seed_update::SEED_UPDATE_TEMP_PREFIX)
+                    })
+        })
         .collect();
     dirs.sort();
     dirs

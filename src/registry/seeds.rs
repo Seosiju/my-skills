@@ -184,7 +184,8 @@ pub(crate) struct SeedStatus {
 /// Entries inside a seed directory that `hash_directory` does not cover
 /// (symlinks, nested `.git`, non-benign ignored dirs like `.omc`, non-regular
 /// files, or unexpected empty directories). Benign OS/runtime caches
-/// (`__pycache__`, `.DS_Store`, `Thumbs.db`, `*.pyc`) are excluded.
+/// (`.DS_Store` and regular `*.pyc`/`*.pyo` files directly inside `__pycache__`)
+/// are excluded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UntrackedEntries {
     pub has_nested_git: bool,
@@ -197,15 +198,47 @@ impl UntrackedEntries {
     }
 }
 
-fn is_benign_cache_entry(rel: &Path, is_dir: bool) -> bool {
+fn is_git_entry_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
+fn is_non_benign_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        n != "__pycache__" && !n.eq_ignore_ascii_case(".git") && IGNORED_DIRS.contains(&n)
+    })
+}
+
+fn has_non_benign_ignored_ancestor(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|component| match component {
+            std::path::Component::Normal(part) => is_non_benign_ignored_dir_name(part),
+            _ => false,
+        })
+    })
+}
+
+fn has_pycache_ancestor(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|component| match component {
+            std::path::Component::Normal(part) => part == "__pycache__",
+            _ => false,
+        })
+    })
+}
+
+fn is_benign_cache_file(rel: &Path) -> bool {
     let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if is_dir {
-        name == "__pycache__"
-    } else {
-        matches!(name, ".DS_Store" | "Thumbs.db") || name.ends_with(".pyc")
+    if name == ".DS_Store" {
+        return true;
     }
+    let directly_in_pycache = rel
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|dir| dir == "__pycache__");
+    directly_in_pycache && (name.ends_with(".pyc") || name.ends_with(".pyo"))
 }
 
 pub(crate) fn find_untracked_entries(root: &Path, skill_name: &str) -> Result<UntrackedEntries> {
@@ -249,7 +282,7 @@ pub(crate) fn find_untracked_entries(root: &Path, skill_name: &str) -> Result<Un
         let file_type = entry.file_type();
         let name = entry.file_name();
 
-        if name == ".git" {
+        if is_git_entry_name(name) {
             result.has_nested_git = true;
             result.paths.push(rel_str);
             if file_type.is_dir() {
@@ -257,18 +290,31 @@ pub(crate) fn find_untracked_entries(root: &Path, skill_name: &str) -> Result<Un
             }
             continue;
         }
+        // Inside an already-recorded non-benign ignored dir (e.g. `.omc`), keep
+        // descending only to catch nested `.git` metadata above.
+        if has_non_benign_ignored_ancestor(rel) {
+            continue;
+        }
         if file_type.is_symlink() {
             result.paths.push(rel_str);
             continue;
         }
         if file_type.is_dir() {
-            if is_benign_cache_entry(rel, true) {
-                iter.skip_current_dir();
+            if name == "__pycache__" {
+                if has_pycache_ancestor(rel) {
+                    result.paths.push(rel_str);
+                }
+                // Always descend into `__pycache__` to inspect for `.git`,
+                // symlinks, or non-bytecode files.
                 continue;
             }
-            if IGNORED_DIRS.iter().any(|ignored| name == *ignored) {
+            if is_non_benign_ignored_dir_name(name) {
                 result.paths.push(rel_str);
-                iter.skip_current_dir();
+                // Do not prune: scan inside for nested `.git`.
+                continue;
+            }
+            if has_pycache_ancestor(rel) {
+                result.paths.push(rel_str);
                 continue;
             }
             // Empty directories not expected by the bundled seed layout are untracked.
@@ -286,7 +332,7 @@ pub(crate) fn find_untracked_entries(root: &Path, skill_name: &str) -> Result<Un
             result.paths.push(rel_str);
             continue;
         }
-        if is_ignored(rel) && !is_benign_cache_entry(rel, false) {
+        if is_ignored(rel) && !is_benign_cache_file(rel) {
             result.paths.push(rel_str);
         }
     }
