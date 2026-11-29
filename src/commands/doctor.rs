@@ -506,7 +506,7 @@ impl Report {
         }
         self.connections.print();
         if let Some(seeds) = self.seeds.as_ref().filter(|seeds| !seeds.is_empty()) {
-            seeds::print_seed_section(seeds, true, false);
+            seeds::print_seed_section(seeds, true, true);
         }
         if let Some(validation) = &self.full_validation {
             validation.print();
