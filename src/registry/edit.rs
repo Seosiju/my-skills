@@ -237,7 +237,6 @@ pub(crate) fn prepare_new_skill(
     })
 }
 
-#[allow(dead_code)]
 pub(crate) struct SeedMetadataUpdate<'a> {
     pub skill: &'a str,
     pub revision: &'a str,
@@ -249,7 +248,6 @@ pub(crate) struct SeedMetadataUpdate<'a> {
 /// `source_hash` for one or more skills in `my-skills.toml`. Pure (takes no lock):
 /// callers acquire `EditLock` for real writes and may also invoke this unlocked
 /// during `--dry-run` / planning to verify the manifest sections are editable.
-#[allow(dead_code)]
 pub(crate) fn prepare_seed_metadata_locked(
     path: &Path,
     updates: &[SeedMetadataUpdate<'_>],
@@ -689,7 +687,6 @@ fn set_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: 
 /// last non-blank, non-comment line of the section (never inside a multiline
 /// value) so trailing blank lines and comments belonging to the next section
 /// stay untouched.
-#[allow(dead_code)]
 fn set_key_in_section(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: String) {
     let outside = lines_outside_multiline(lines);
     let is_key = |index: usize, line: &String| {
@@ -715,7 +712,6 @@ fn set_key_in_section(lines: &mut Vec<String>, start: usize, end: usize, key: &s
     lines.insert(insert_at, value);
 }
 
-#[allow(dead_code)]
 fn remove_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str) {
     let outside = lines_outside_multiline(lines);
     let is_key = |index: usize, line: &String| {

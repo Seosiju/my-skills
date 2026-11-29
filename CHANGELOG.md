@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 This project follows a GitHub-first release flow. Git tags and GitHub Releases
 are the release source of truth while PyPI publishing remains undecided.
 
+## [1.5.4] - 2026-11-29
+
+### Added
+
+- **Safe built-in seed management (`my-skills seed status|diff|update`):**
+  - Added the `my-skills seed` subcommand group (16th CLI command, mirroring `my-skills hooks`) to inspect, compare, and safely update built-in starter skills (`cli-inventory`, `my-skills`) inside your registry without overwriting local customizations:
+    - `my-skills seed status [--json]`: read-only freshness report (`current`, `outdated`, `customized`, `missing`, `error`) with `locally_modified` and `can_update_cleanly` flags.
+    - `my-skills seed diff <SKILL> [--patch] [--json]`: read-only LF-normalized comparison from registry (`a/`) to bundled seed (`b/`), including unified patches and `untracked` entries (`0` identical, `1` different/missing, `2` error).
+    - `my-skills seed update [SKILL...] [--dry-run] [--force] [--keep-local] [--no-sync] [--json]`: all-or-nothing atomic seed refresh with `EditLock` → `StateLock` ordering, pinned physical `skills/` swap targets, rollback preserving concurrent file/permission edits under `recovery_paths`, `my-skills.toml` metadata updates, and immediate copy-host sync (opt-out via `--no-sync`).
+  - Added optional `source_hash` tracking in `my-skills.toml` (written on `init-registry` and `seed update`) plus verified `KNOWN_CLEAN_SEED_HASHES` covering `v1.4.0`–`v1.5.3` so unmodified registries upgrade cleanly without `--force`, while customized or Python `0.4.x` unverified seeds block with structured `next_actions`.
+  - Added sticky `--keep-local` (`source_hash = "keep-local"`) so deliberately kept seeds are never auto-overwritten on future versions (even if their bytes match a historical hash) and are skipped by the post-`update` tip.
+  - Hard safety blocks never overridden even by `--force`: symlinked seed directories (`block_seed_symlink`), non-directories (`block_seed_not_dir`), nested `.git` (case-insensitive, including inside `.omc` or `__pycache__`, `block_seed_nested_git`), host-directory overlaps (`block_seed_host_overlap`), `my-skills.local.toml` seed metadata overrides (`block_seed_local_override`), read errors (`block_seed_error`), and uneditable manifests (`block_seed_manifest_uneditable`). Bare `seed update` also refuses to silently recreate deleted seeds (`block_seed_missing`; name the skill explicitly to restore).
+- **Upgrade discovery cues:**
+  - `my-skills update` now prints a read-only 1-line tip after a successful semver upgrade (skipping `--check`, `--dry-run`, downgrades, and `keep-local` seeds) when registered built-in seeds are at an older revision.
+  - `my-skills doctor` now shares the same `locally_modified` / `can_update_cleanly` inspection with `seed status` and prints a `hint:` pointing to `seed diff` / `seed update` whenever any seed is `outdated` or `missing`.
+
+### Fixed
+
+- **Multiline TOML string safety in manifest editing (`src/registry/edit.rs`):** Section headers (`[skills.*]`) and key edits now ignore lines inside multiline basic (`"""..."""`) and literal (`'''...'''`) TOML strings and handle inline header comments (`[skills.name] # comment`), preventing edits to `enable`/`disable`/seed metadata from landing inside user notes or adjacent sections.
+
 ## [1.5.3] - 2026-11-29
 
 First GitHub Release since `v1.5.0` — also ships the `1.5.1` (public seed cleanup, `doctor` seed freshness) and `1.5.2` (opt-out `new`/`import` immediate sync, `--yes` removal, structured `BLOCK` `next_actions`, per-skill `sync <skill...> --force`) changes below.

@@ -30,7 +30,6 @@ const SEED_REVISION: &str = env!("CARGO_PKG_VERSION");
 /// Explicit `source_hash` marker written by `my-skills seed update --keep-local`
 /// so future upgrades never silently overwrite a deliberately kept seed even if
 /// its bytes match a historical clean seed hash.
-#[allow(dead_code)]
 pub(crate) const KEEP_LOCAL_MARKER: &str = "keep-local";
 
 /// Verified LF-normalized hashes of unmodified built-in seeds shipped in
@@ -121,7 +120,6 @@ pub(crate) fn bundled_revision() -> &'static str {
     SEED_REVISION
 }
 
-#[allow(dead_code)]
 pub(crate) fn bundled_entries(name: &str) -> Vec<(&'static str, &'static [u8])> {
     if !is_builtin_seed(name) {
         return Vec::new();
@@ -144,7 +142,6 @@ pub(crate) fn embedded_seed_hash(name: &str) -> Option<String> {
     Some(hash::hash_entries(bundled_entries(name)))
 }
 
-#[allow(dead_code)]
 pub(crate) fn write_seed_to_dir(name: &str, dir: &Path) -> Result<()> {
     for (relative, contents) in bundled_entries(name) {
         let path = dir.join(relative);
@@ -464,7 +461,6 @@ impl SeedStatus {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn print_seed_section(seeds: &[SeedStatus], leading_blank: bool, include_hint: bool) {
     if leading_blank {
         println!("\nSeeds:");
@@ -842,6 +838,23 @@ mod tests {
                 hash::hash_directory(&dir.path().join(name)).unwrap(),
                 embedded_seed_hash(name).unwrap(),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_clean_seed_hashes_are_well_formed() {
+        assert!(!KNOWN_CLEAN_SEED_HASHES.is_empty());
+        for (name, digest) in KNOWN_CLEAN_SEED_HASHES {
+            assert!(is_builtin_seed(name), "unknown seed in table: {name}");
+            let hex = digest
+                .strip_prefix("sha256:")
+                .expect("known clean hash must start with sha256:");
+            assert_eq!(hex.len(), 64, "digest length for {name}: {digest}");
+            assert!(
+                hex.bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "digest must be lowercase hex for {name}: {digest}"
             );
         }
     }
