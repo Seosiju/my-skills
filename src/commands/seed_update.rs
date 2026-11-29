@@ -1066,11 +1066,13 @@ fn snapshot_file_modes(root: &Path) -> Result<BTreeMap<String, u32>> {
 
     let mut modes = BTreeMap::new();
     let entries = WalkDir::new(root)
-        .min_depth(1)
+        .min_depth(0)
         .follow_links(false)
         .follow_root_links(false)
         .into_iter()
-        .filter_entry(|entry| !IGNORED_DIRS.iter().any(|name| entry.file_name() == *name));
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !IGNORED_DIRS.iter().any(|name| entry.file_name() == *name)
+        });
     for entry in entries {
         let entry = entry.map_err(|err| {
             let path = err.path().unwrap_or(root).to_path_buf();
@@ -1079,25 +1081,29 @@ fn snapshot_file_modes(root: &Path) -> Result<BTreeMap<String, u32>> {
                 .unwrap_or_else(|| io::Error::other("filesystem loop while walking directory"));
             Error::io(path, source)
         })?;
-        if !entry.file_type().is_file() {
+        let file_type = entry.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
             continue;
         }
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .expect("entry is under root");
-        if is_ignored(rel) {
-            continue;
-        }
-        let name = rel
-            .to_str()
-            .ok_or_else(|| {
-                Error::io(
-                    entry.path(),
-                    io::Error::new(io::ErrorKind::InvalidData, "file path is not valid UTF-8"),
-                )
-            })?
-            .replace(MAIN_SEPARATOR, "/");
+        let name = if entry.depth() == 0 {
+            ".".to_owned()
+        } else {
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .expect("entry is under root");
+            if is_ignored(rel) {
+                continue;
+            }
+            rel.to_str()
+                .ok_or_else(|| {
+                    Error::io(
+                        entry.path(),
+                        io::Error::new(io::ErrorKind::InvalidData, "file path is not valid UTF-8"),
+                    )
+                })?
+                .replace(MAIN_SEPARATOR, "/")
+        };
         let meta =
             fs::symlink_metadata(entry.path()).map_err(|err| Error::io(entry.path(), err))?;
         #[cfg(unix)]
@@ -1112,19 +1118,17 @@ fn snapshot_file_modes(root: &Path) -> Result<BTreeMap<String, u32>> {
     Ok(modes)
 }
 
-fn target_matches_installed(op: &SwapOp) -> bool {
-    if !matches!(entry_kind(&op.target), Ok(EntryKind::Dir)) {
+fn dir_matches_installed(dir: &Path, op: &SwapOp) -> bool {
+    if !matches!(entry_kind(dir), Ok(EntryKind::Dir)) {
         return false;
     }
-    if hash::hash_directory(&op.target).ok().as_deref() != Some(op.installed_hash.as_str()) {
+    if hash::hash_directory(dir).ok().as_deref() != Some(op.installed_hash.as_str()) {
         return false;
     }
-    if !seeds::find_untracked_entries(&op.target, &op.skill)
-        .is_ok_and(|untracked| untracked.is_empty())
-    {
+    if !seeds::find_untracked_entries(dir, &op.skill).is_ok_and(|untracked| untracked.is_empty()) {
         return false;
     }
-    snapshot_file_modes(&op.target).ok().as_ref() == Some(&op.installed_modes)
+    snapshot_file_modes(dir).ok().as_ref() == Some(&op.installed_modes)
 }
 
 fn rollback(
@@ -1137,21 +1141,18 @@ fn rollback(
     let mut retained_backups = Vec::new();
     let mut preserved_edits = Vec::new();
     for op in done.iter().rev() {
-        if target_matches_installed(op) {
-            if let Err(err) = rename(&op.target, &op.stage) {
-                errors.push(format!("{}: {err}", display_path(&op.target)));
-                retained_backups.extend(op.backup.clone());
-                continue;
+        // Move the live target into the private work directory BEFORE verifying
+        // it so a concurrent chmod or edit right before rename cannot be lost.
+        if let Err(err) = rename(&op.target, &op.stage) {
+            errors.push(format!("{}: {err}", display_path(&op.target)));
+            retained_backups.extend(op.backup.clone());
+            continue;
+        }
+        if !dir_matches_installed(&op.stage, op) {
+            match fs::rename(&op.stage, &op.recovery) {
+                Ok(()) => preserved_edits.push(op.recovery.clone()),
+                Err(_) => preserved_edits.push(op.stage.clone()),
             }
-        } else {
-            // Concurrent modifications appeared in the newly installed target;
-            // move it to a preserved recovery path instead of discarding it.
-            if let Err(err) = rename(&op.target, &op.recovery) {
-                errors.push(format!("{}: {err}", display_path(&op.target)));
-                retained_backups.extend(op.backup.clone());
-                continue;
-            }
-            preserved_edits.push(op.recovery.clone());
         }
         if let Some(backup) = &op.backup
             && let Err(err) = rename(backup, &op.target)
@@ -1887,6 +1888,40 @@ mod tests {
             .mode()
             & 0o7777;
         assert_eq!(recovered_mode, 0o755);
+
+        // Also verify a directory chmod on the installed seed root is preserved
+        // even when it occurs immediately before the rollback rename.
+        let setup_dir = tests::setup();
+        let target_dir = setup_dir.ops[0].target.clone();
+        let mut verified = 0;
+        let failure = run_swaps(
+            &setup_dir.ops,
+            &mut |from, to| fs::rename(from, to),
+            &mut |_| {
+                verified += 1;
+                if verified == 2 {
+                    let mut perms = fs::metadata(&target_dir).unwrap().permissions();
+                    perms.set_mode(0o700);
+                    fs::set_permissions(&target_dir, perms).unwrap();
+                    Err("second seed changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut || panic!("commit must not run after failed second verify"),
+        )
+        .unwrap_err();
+        assert!(!failure.rollback_failed);
+        assert_eq!(
+            failure.recovery_paths,
+            vec![setup_dir.ops[0].recovery.clone()]
+        );
+        let recovered_dir_mode = fs::metadata(&setup_dir.ops[0].recovery)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(recovered_dir_mode, 0o700);
     }
 
     #[cfg(unix)]

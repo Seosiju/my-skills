@@ -369,7 +369,11 @@ fn verify_seed_metadata_edit(
         let is_seed_meta =
             |key: &str| matches!(key, "source_type" | "source_revision" | "source_hash");
         for (key, value) in before_skill {
-            if !is_seed_meta(key) && skill.get(key) != Some(value) {
+            if !is_seed_meta(key)
+                && !skill
+                    .get(key)
+                    .is_some_and(|after_value| toml_values_equal(value, after_value))
+            {
                 return Err(Error::Manifest(format!(
                     "unexpected manifest edit to [skills.{}].{key} in {}",
                     update.skill,
@@ -378,7 +382,11 @@ fn verify_seed_metadata_edit(
             }
         }
         for (key, value) in skill {
-            if !is_seed_meta(key) && before_skill.get(key) != Some(value) {
+            if !is_seed_meta(key)
+                && !before_skill
+                    .get(key)
+                    .is_some_and(|before_value| toml_values_equal(before_value, value))
+            {
                 return Err(Error::Manifest(format!(
                     "unexpected manifest edit to [skills.{}].{key} in {}",
                     update.skill,
@@ -394,7 +402,11 @@ fn verify_seed_metadata_edit(
         )));
     }
     for (key, value) in &after_table {
-        if key != "skills" && before_table.get(key) != Some(value) {
+        if key != "skills"
+            && !before_table
+                .get(key)
+                .is_some_and(|before_value| toml_values_equal(before_value, value))
+        {
             return Err(Error::Manifest(format!(
                 "unexpected manifest edit to [{key}] in {}",
                 path.display()
@@ -409,7 +421,9 @@ fn verify_seed_metadata_edit(
     }
     for (name, value) in after_skills {
         if !updates.iter().any(|update| update.skill == name)
-            && before_skills.and_then(|skills| skills.get(name)) != Some(value)
+            && !before_skills
+                .and_then(|skills| skills.get(name))
+                .is_some_and(|before_value| toml_values_equal(before_value, value))
         {
             return Err(Error::Manifest(format!(
                 "unexpected manifest edit to [skills.{name}] in {}",
@@ -418,6 +432,21 @@ fn verify_seed_metadata_edit(
         }
     }
     Ok(())
+}
+
+fn toml_values_equal(left: &toml::Value, right: &toml::Value) -> bool {
+    match (left, right) {
+        (toml::Value::Float(a), toml::Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (toml::Value::Array(a), toml::Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| toml_values_equal(x, y))
+        }
+        (toml::Value::Table(a), toml::Value::Table(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|bv| toml_values_equal(v, bv)))
+        }
+        _ => left == right,
+    }
 }
 
 fn register(
