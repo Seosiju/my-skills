@@ -86,23 +86,35 @@ imports return exit 1 with a reason.
 
 - `my-skills seed status [--json]` checks registered built-in seeds
   (`cli-inventory`, `my-skills`) against the CLI's bundled copies and reports
-  `status`, `locally_modified`, and `can_update_cleanly` (read-only).
+  `status`, `locally_modified`, and `can_update_cleanly` (read-only; text output
+  prints a `hint:` line when any seed is `outdated` or `missing`).
 - `my-skills seed diff <name> [--patch] [--json]` compares the registry copy
   (`a/`) against the bundled seed (`b/`) without writing. Exit `0` means
   identical, `1` means differences or missing, and `2` means an error.
 - `my-skills seed update [name...] [--dry-run] [--force] [--keep-local] [--no-sync] [--json]`
   updates clean built-in seeds atomically and immediately syncs updated or
   restored enabled skills to copy-mode hosts (pass `--no-sync` to skip).
-  Customized, unverified, or untracked-entry seeds return `BLOCKED` by default;
-  bare `seed update` also blocks on a missing seed instead of recreating it
-  silently (name the skill explicitly to restore it).
+  Seeds edited since an older seed revision block (`block_seed_customized`),
+  unverified or untracked-entry seeds block (`block_seed_unverified`,
+  `block_seed_untracked_entries`), and seeds customized at the current revision
+  are skipped (`skip_customized`, exit `0`). Bare `seed update` also blocks on a
+  missing seed (`block_seed_missing`) instead of recreating it silently (name
+  the skill explicitly to restore it).
+- Exit codes and JSON for `seed update`: `--dry-run` exits `0` even when
+  `blocked: true` (always check `blocked`, `applicable`, and `block_reasons`,
+  which may include `edit_busy` or `inactive_registry`). A real run with any
+  blocked seed or a `plan_changed` race writes nothing and exits `1`; usage,
+  `unknown_skill`, `inactive_registry`, and `state_busy` errors exit `2`.
+  Applied JSON includes `applied`, `actions`, `block_reasons`, `summary`,
+  `cleanup_warnings`, `synced`, and `next_actions` (including `review_git`).
 - `--keep-local` records a sticky `source_hash = "keep-local"` marker for the
   current CLI version so future updates never overwrite local edits and
   `my-skills update` skips the seed tip (unmodified `current` seeds stay clean).
 - `--force` overrides customized, unverified, or non-benign untracked entries
   for named skills or all registered built-in seeds (at most 2). It never
-  overrides symlinks, non-directories, nested `.git`, `my-skills.local.toml`
-  seed overrides, read errors, or uneditable manifests.
+  overrides a symlinked seed directory (`block_seed_symlink`), non-directories,
+  nested `.git`, `my-skills.local.toml` seed overrides, read errors, or
+  uneditable manifests.
 - Agent merge workflow when a seed is `BLOCKED`: run
   `my-skills seed diff <name> --patch`, merge desired upstream edits into the
   canonical skill, then run `my-skills seed update <name> --keep-local` (or
