@@ -10,8 +10,9 @@
 //! Untracked-entry boundary: nested `.git`, links, non-benign ignored
 //! directories (`.omc`, ...), special files, and unexpected empty directories
 //! block an update (`--force` overrides all but `.git`). Benign OS/runtime
-//! caches (`__pycache__`, `.DS_Store`, `Thumbs.db`, `*.pyc`) are dropped with
-//! the old seed directory because they hold no user-authored content.
+//! caches (`.DS_Store` and regular `*.pyc`/`*.pyo` files directly inside
+//! `__pycache__`) are dropped with the old seed directory because they hold no
+//! user-authored content.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::SeedUpdateArgs;
@@ -31,9 +33,14 @@ use crate::platform::paths::display_path;
 use crate::registry::edit::{self, EditLock, SeedMetadataUpdate};
 use crate::registry::import;
 use crate::registry::manifest::{self, CliOverrides, LOCAL_MANIFEST_FILE, MANIFEST_FILE, Manifest};
-use crate::registry::root::{self, RootResolution};
+use crate::registry::root::{self, RegistryMeta, RootResolution};
 use crate::registry::seeds::{self, KEEP_LOCAL_MARKER, SeedFreshness};
 use crate::{Error, Result};
+
+/// Prefix for temporary staging/backup workspaces created by `seed update`.
+/// Shared with `validate` so a same-volume fallback or retained backup inside
+/// `skills/` is never enumerated as a skill directory.
+pub(crate) const SEED_UPDATE_TEMP_PREFIX: &str = ".my-skills-seed-update-";
 
 pub fn run(args: &SeedUpdateArgs) -> ExitCode {
     match execute(args) {
@@ -62,6 +69,7 @@ enum Kind {
     BlockError,
     BlockLocalOverride,
     BlockManifestUneditable,
+    BlockHostOverlap,
 }
 
 impl Kind {
@@ -83,6 +91,7 @@ impl Kind {
             Kind::BlockError => "block_seed_error",
             Kind::BlockLocalOverride => "block_seed_local_override",
             Kind::BlockManifestUneditable => "block_seed_manifest_uneditable",
+            Kind::BlockHostOverlap => "block_seed_host_overlap",
         }
     }
 
@@ -99,6 +108,7 @@ impl Kind {
                 | Kind::BlockError
                 | Kind::BlockLocalOverride
                 | Kind::BlockManifestUneditable
+                | Kind::BlockHostOverlap
         )
     }
 
@@ -122,6 +132,12 @@ struct Planned {
     from_revision: Option<String>,
     from_hash: Option<String>,
     to_hash: String,
+    /// When `Some`, overrides `to_hash` as the `source_hash` written to
+    /// `my-skills.toml` (for preserving an existing `keep-local` marker).
+    metadata_source_hash: Option<String>,
+    /// Resolved target directory path and canonicalized parent at plan time.
+    target_dir: PathBuf,
+    target_parent_canonical: Option<PathBuf>,
     reason: Option<String>,
     next_actions: Vec<NextAction>,
     /// Untracked entries the update replaces (only non-empty with `--force`).
@@ -148,7 +164,9 @@ impl Planned {
 
     /// The `source_hash` a metadata write records.
     fn new_source_hash(&self) -> &str {
-        if self.kind == Kind::KeepLocal {
+        if let Some(hash) = self.metadata_source_hash.as_deref() {
+            hash
+        } else if self.kind == Kind::KeepLocal {
             KEEP_LOCAL_MARKER
         } else {
             &self.to_hash
@@ -231,6 +249,17 @@ fn plan(
         .filter_map(|name| manifest.skills.get(name))
         .map(|skill| plan_skill(manifest, skill, args))
         .collect();
+    let skills_dir = manifest.skills_dir();
+    // Every directory write (`Update` and `Restore`) must stay outside host dirs.
+    for action in actions.iter_mut().filter(|a| a.kind.writes_files()) {
+        if let Err(err) = check_outside_hosts(manifest, &skills_dir, &action.target_dir) {
+            action.next_actions.clear();
+            action.untracked.clear();
+            *action = action
+                .clone()
+                .block(Kind::BlockHostOverlap, err.to_string());
+        }
+    }
     // P1-8: a metadata write must be possible before anything is promised.
     for action in actions.iter_mut().filter(|a| a.kind.writes_metadata()) {
         let result = edit::prepare_seed_metadata_locked(manifest_path, &[action.metadata_update()]);
@@ -248,9 +277,34 @@ fn plan(
     actions
 }
 
+fn canonical_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let absolute = std::path::absolute(parent).ok()?;
+    let mut missing = Vec::new();
+    for ancestor in absolute.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::canonicalize(ancestor) {
+            Ok(existing) => {
+                let full = missing
+                    .iter()
+                    .rev()
+                    .fold(existing, |resolved, name| resolved.join(name));
+                return Some(full);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(name) = ancestor.file_name() {
+                    missing.push(name);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArgs) -> Planned {
     let name = skill.name.as_str();
     let bundled_rev = seeds::bundled_revision();
+    let skill_dir = manifest.skill_dir(name);
     let base = Planned {
         skill: skill.name.clone(),
         kind: Kind::Unchanged,
@@ -259,6 +313,9 @@ fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArg
             .then(|| skill.main_source_revision.clone()),
         from_hash: None,
         to_hash: seeds::embedded_seed_hash(name).unwrap_or_default(),
+        metadata_source_hash: None,
+        target_parent_canonical: canonical_parent(&skill_dir),
+        target_dir: skill_dir.clone(),
         reason: None,
         next_actions: Vec::new(),
         untracked: Vec::new(),
@@ -273,7 +330,6 @@ fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArg
             ),
         );
     }
-    let skill_dir = manifest.skill_dir(name);
     let entry = match entry_kind(&skill_dir) {
         Ok(EntryKind::File) => {
             return base.block(
@@ -295,17 +351,34 @@ fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArg
     };
     let mut base = base;
     base.from_hash = status.installed_hash.clone();
-    let metadata_current =
-        skill.main_source_revision == bundled_rev && skill.main_source_hash == base.to_hash;
-    let current = if metadata_current {
-        Kind::Unchanged
-    } else {
-        Kind::MetadataUpdate
+    let already_keep_local = seeds::is_keep_local(&skill.main_source_hash);
+    let plan_current = |mut planned: Planned| -> Planned {
+        if already_keep_local && !args.force {
+            // Preserve an existing `keep-local` marker across both bare
+            // `seed update` and `seed update --keep-local`.
+            planned.metadata_source_hash = Some(skill.main_source_hash.clone());
+            if skill.main_source_revision == bundled_rev {
+                planned.set(Kind::Unchanged)
+            } else {
+                planned.set(Kind::MetadataUpdate)
+            }
+        } else if already_keep_local && args.force {
+            // Explicit `--force` resets `keep-local` back to the bundled hash.
+            let mut planned = planned.set(Kind::MetadataUpdate);
+            planned.forced = true;
+            planned
+        } else if skill.main_source_revision == bundled_rev
+            && skill.main_source_hash == planned.to_hash
+        {
+            planned.set(Kind::Unchanged)
+        } else {
+            planned.set(Kind::MetadataUpdate)
+        }
     };
 
     if matches!(entry, EntryKind::Link(_)) && !args.keep_local {
         if status.status == SeedFreshness::Current {
-            return base.set(current);
+            return plan_current(base);
         }
         return base.block(
             Kind::BlockSymlink,
@@ -323,13 +396,14 @@ fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArg
     if args.keep_local {
         return match status.status {
             SeedFreshness::Missing => missing_block(base, &skill_dir),
-            SeedFreshness::Current => base.set(current),
+            SeedFreshness::Current => plan_current(base),
             SeedFreshness::Outdated | SeedFreshness::Customized => {
-                if skill.main_source_revision == bundled_rev
-                    && skill.main_source_hash == KEEP_LOCAL_MARKER
-                {
+                if skill.main_source_revision == bundled_rev && already_keep_local {
                     base.set(Kind::Unchanged)
                 } else {
+                    if already_keep_local {
+                        base.metadata_source_hash = Some(skill.main_source_hash.clone());
+                    }
                     base.set(Kind::KeepLocal)
                 }
             }
@@ -345,7 +419,7 @@ fn plan_skill(manifest: &Manifest, skill: &manifest::Skill, args: &SeedUpdateArg
                 missing_block(base, &skill_dir)
             };
         }
-        SeedFreshness::Current => return base.set(current),
+        SeedFreshness::Current => return plan_current(base),
         SeedFreshness::Outdated => {
             if status.locally_modified == Some(false) {
                 base.set(Kind::Update)
@@ -454,8 +528,11 @@ fn same_plan(before: &[Planned], after: &[Planned]) -> bool {
             a.skill == b.skill
                 && a.kind == b.kind
                 && a.from_hash == b.from_hash
+                && a.new_source_hash() == b.new_source_hash()
                 && a.forced == b.forced
                 && a.untracked == b.untracked
+                && a.target_dir == b.target_dir
+                && a.target_parent_canonical == b.target_parent_canonical
         })
 }
 
@@ -541,12 +618,14 @@ fn execute(args: &SeedUpdateArgs) -> Result<ExitCode> {
     }
 
     let edit_lock = EditLock::acquire(&manifest_path)?;
+    let state_lock = StateLock::acquire(&default_state_path())?;
     resolution.recheck_write()?;
     let reloaded = manifest::load_manifest(&resolution.root, &CliOverrides::default())?;
     let replanned = select(&reloaded, args)
         .map(|names| plan(&reloaded, &manifest_path, &names, args))
         .ok();
     if !replanned.is_some_and(|after| same_plan(&actions, &after)) {
+        drop(state_lock);
         drop(edit_lock);
         return Ok(plan_changed(
             &resolution,
@@ -556,7 +635,6 @@ fn execute(args: &SeedUpdateArgs) -> Result<ExitCode> {
                 .into(),
         ));
     }
-    let state_lock = StateLock::acquire(&default_state_path())?;
 
     let outcome = match apply_changes(&reloaded, &manifest_path, &actions) {
         Ok(cleanup_warnings) => Outcome::applied(cleanup_warnings),
@@ -664,8 +742,13 @@ struct SwapOp {
     stage: PathBuf,
     /// `Some` for an update (the old directory moves here); `None` for a restore.
     backup: Option<PathBuf>,
+    /// Where a concurrently modified `target` is preserved during rollback.
+    recovery: PathBuf,
     expected_hash: Option<String>,
     expected_untracked: Vec<String>,
+    /// Expected hash of the newly installed bundled seed (verified before
+    /// discarding `target` during rollback).
+    installed_hash: String,
     skill: String,
 }
 
@@ -676,8 +759,8 @@ struct SwapFailure {
     plan_changed: bool,
     /// True when a rollback step failed; the work directory is then kept.
     rollback_failed: bool,
-    /// Backup directories still holding the original seed files.
-    retained: Vec<PathBuf>,
+    /// Preserved backup directories or concurrent-edit recovery paths kept on disk.
+    recovery_paths: Vec<PathBuf>,
 }
 
 impl SwapFailure {
@@ -686,9 +769,40 @@ impl SwapFailure {
             message,
             plan_changed: false,
             rollback_failed: false,
-            retained: Vec::new(),
+            recovery_paths: Vec::new(),
         }
     }
+}
+
+fn check_outside_hosts(manifest: &Manifest, skills_dir: &Path, target: &Path) -> Result<()> {
+    let hosts: Vec<PathBuf> = import::target_paths(manifest).collect();
+    import::ensure_outside_hosts(skills_dir, hosts.iter().cloned())?;
+    import::ensure_outside_hosts(target, hosts.iter().cloned())?;
+    for host in &hosts {
+        import::ensure_outside_hosts(host, std::iter::once(target.to_path_buf()))?;
+    }
+    let work_parent = planned_work_parent(skills_dir, &hosts);
+    import::ensure_outside_hosts(&work_parent, hosts)?;
+    Ok(())
+}
+
+fn planned_work_parent(skills_dir: &Path, hosts: &[PathBuf]) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(skills_dir) {
+        if let Some(parent) = canonical.parent().filter(|p| !p.as_os_str().is_empty())
+            && parent.is_dir()
+            && same_device(parent, &canonical)
+            && import::ensure_outside_hosts(parent, hosts.iter().cloned()).is_ok()
+        {
+            return parent.to_path_buf();
+        }
+        return canonical;
+    }
+    if let Some(parent) = skills_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        && import::ensure_outside_hosts(parent, hosts.iter().cloned()).is_ok()
+    {
+        return parent.to_path_buf();
+    }
+    skills_dir.to_path_buf()
 }
 
 /// Apply every planned write; returns cleanup warnings on success.
@@ -712,11 +826,15 @@ fn apply_changes(
     }
 
     let skills_dir = manifest.skills_dir();
+    for action in &file_actions {
+        let target = manifest.skill_dir(&action.skill);
+        check_outside_hosts(manifest, &skills_dir, &target).map_err(fail)?;
+    }
     if file_actions.iter().any(|a| a.kind == Kind::Restore) {
-        import::ensure_outside_hosts(&skills_dir, import::target_paths(manifest)).map_err(fail)?;
         fs::create_dir_all(&skills_dir).map_err(|err| fail(Error::io(&skills_dir, err)))?;
     }
-    let work = work_dir(&skills_dir).map_err(fail)?;
+    let work = work_dir(&skills_dir, manifest).map_err(fail)?;
+    import::ensure_outside_hosts(work.path(), import::target_paths(manifest)).map_err(fail)?;
 
     let mut ops = Vec::with_capacity(file_actions.len());
     for action in &file_actions {
@@ -736,10 +854,12 @@ fn apply_changes(
         ops.push(SwapOp {
             backup: (action.kind == Kind::Update)
                 .then(|| work.path().join(format!("backup-{}", action.skill))),
+            recovery: work.path().join(format!("recovered-{}", action.skill)),
             target,
             stage,
             expected_hash: action.from_hash.clone(),
             expected_untracked: action.untracked.clone(),
+            installed_hash: action.to_hash.clone(),
             skill: action.skill.clone(),
         });
     }
@@ -751,8 +871,8 @@ fn apply_changes(
         &mut || manifest_edit.commit(),
     );
     if let Err(mut failure) = result {
-        if failure.rollback_failed {
-            // Never delete what may be the only copy of the original seed.
+        if failure.rollback_failed || !failure.recovery_paths.is_empty() {
+            // Never delete backups or preserved concurrent edits.
             let kept = work.keep();
             failure.message = format!(
                 "{} (work directory kept at {})",
@@ -782,24 +902,26 @@ fn apply_changes(
 
 /// Temp work directory outside `skills/` when possible (P2-8) so `validate`
 /// and `git add skills` never see staging or backup directories.
-fn work_dir(skills_dir: &Path) -> Result<tempfile::TempDir> {
+fn work_dir(skills_dir: &Path, manifest: &Manifest) -> Result<tempfile::TempDir> {
     let builder = || {
         let mut builder = tempfile::Builder::new();
-        builder.prefix(".my-skills-seed-update-");
+        builder.prefix(SEED_UPDATE_TEMP_PREFIX);
         builder
     };
-    let is_link = !matches!(entry_kind(skills_dir), Ok(EntryKind::Dir));
-    if !is_link
-        && let Some(parent) = skills_dir.parent().filter(|p| !p.as_os_str().is_empty())
+    let hosts: Vec<PathBuf> = import::target_paths(manifest).collect();
+    let canonical = fs::canonicalize(skills_dir).unwrap_or_else(|_| skills_dir.to_path_buf());
+    if let Some(parent) = canonical.parent().filter(|p| !p.as_os_str().is_empty())
         && parent.is_dir()
-        && same_device(parent, skills_dir)
+        && same_device(parent, &canonical)
+        && import::ensure_outside_hosts(parent, hosts.iter().cloned()).is_ok()
         && let Ok(dir) = builder().tempdir_in(parent)
     {
         return Ok(dir);
     }
+    import::ensure_outside_hosts(&canonical, hosts)?;
     builder()
-        .tempdir_in(skills_dir)
-        .map_err(|err| Error::io(skills_dir, err))
+        .tempdir_in(&canonical)
+        .map_err(|err| Error::io(&canonical, err))
 }
 
 #[cfg(unix)]
@@ -901,7 +1023,7 @@ fn run_swaps(
                     let mut failure = rollback(&done, rename, message, false);
                     failure.rollback_failed = true;
                     failure.plan_changed = false;
-                    failure.retained.insert(0, backup.clone());
+                    failure.recovery_paths.insert(0, backup.clone());
                     failure.message = format!(
                         "{}; could not restore {}: {restore}; original seed files kept at {}",
                         failure.message,
@@ -925,48 +1047,81 @@ fn run_swaps(
     Ok(())
 }
 
+fn target_matches_installed(op: &SwapOp) -> bool {
+    if !matches!(entry_kind(&op.target), Ok(EntryKind::Dir)) {
+        return false;
+    }
+    if hash::hash_directory(&op.target).ok().as_deref() != Some(op.installed_hash.as_str()) {
+        return false;
+    }
+    seeds::find_untracked_entries(&op.target, &op.skill).is_ok_and(|untracked| untracked.is_empty())
+}
+
 fn rollback(
     done: &[&SwapOp],
     rename: &mut Rename<'_>,
-    message: String,
+    mut message: String,
     plan_changed: bool,
 ) -> SwapFailure {
     let mut errors = Vec::new();
-    let mut retained = Vec::new();
+    let mut retained_backups = Vec::new();
+    let mut preserved_edits = Vec::new();
     for op in done.iter().rev() {
-        if let Err(err) = rename(&op.target, &op.stage) {
-            errors.push(format!("{}: {err}", display_path(&op.target)));
-            retained.extend(op.backup.clone());
-            continue;
+        if target_matches_installed(op) {
+            if let Err(err) = rename(&op.target, &op.stage) {
+                errors.push(format!("{}: {err}", display_path(&op.target)));
+                retained_backups.extend(op.backup.clone());
+                continue;
+            }
+        } else {
+            // Concurrent modifications appeared in the newly installed target;
+            // move it to a preserved recovery path instead of discarding it.
+            if let Err(err) = rename(&op.target, &op.recovery) {
+                errors.push(format!("{}: {err}", display_path(&op.target)));
+                retained_backups.extend(op.backup.clone());
+                continue;
+            }
+            preserved_edits.push(op.recovery.clone());
         }
         if let Some(backup) = &op.backup
             && let Err(err) = rename(backup, &op.target)
         {
             errors.push(format!("{}: {err}", display_path(&op.target)));
-            retained.push(backup.clone());
+            retained_backups.push(backup.clone());
         }
     }
-    if errors.is_empty() {
-        return SwapFailure {
-            message,
-            plan_changed,
-            rollback_failed: false,
-            retained,
-        };
+    if !preserved_edits.is_empty() {
+        let kept = preserved_edits
+            .iter()
+            .map(|path| display_path(path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        message =
+            format!("{message}; concurrent edits in a rolled-back seed were preserved at: {kept}");
     }
-    let kept = retained
-        .iter()
-        .map(|path| display_path(path))
-        .collect::<Vec<_>>()
-        .join(", ");
+    if !errors.is_empty() {
+        let kept = retained_backups
+            .iter()
+            .map(|path| display_path(path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if kept.is_empty() {
+            message = format!("{message}; rollback failed ({})", errors.join("; "));
+        } else {
+            message = format!(
+                "{message}; rollback failed ({}); original seed files kept at: {kept}",
+                errors.join("; ")
+            );
+        }
+    }
+    let mut recovery_paths = retained_backups;
+    recovery_paths.extend(preserved_edits);
+    let rollback_failed = !errors.is_empty();
     SwapFailure {
-        message: format!(
-            "{message}; rollback failed ({}); original seed files kept at: {kept}",
-            errors.join("; ")
-        ),
-        plan_changed: false,
-        rollback_failed: true,
-        retained,
+        message,
+        plan_changed: plan_changed && !rollback_failed && recovery_paths.is_empty(),
+        rollback_failed,
+        recovery_paths,
     }
 }
 
@@ -1012,6 +1167,29 @@ struct Report<'a> {
     actions: &'a [Planned],
     block_reasons: &'a [Value],
     outcome: Option<&'a Outcome>,
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    registry: RegistryMeta,
+    dry_run: bool,
+    applicable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied: Option<bool>,
+    blocked: bool,
+    actions: Vec<Value>,
+    block_reasons: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_message: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recovery_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_warnings: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synced: Option<&'a BTreeMap<String, ImmediateSyncSummary>>,
+    next_actions: Vec<NextAction>,
 }
 
 impl Report<'_> {
@@ -1087,49 +1265,62 @@ impl Report<'_> {
             })
             .collect();
         let blocked = self.blocked();
-        let mut payload = json!({
-            "registry": self.resolution.meta(),
-            "dry_run": self.dry_run,
-            "applicable": !blocked,
-        });
-        if let Some(outcome) = self.outcome {
-            payload["applied"] = json!(outcome.applied);
-        }
-        payload["blocked"] = json!(blocked);
-        payload["actions"] = json!(actions);
-        payload["block_reasons"] = json!(self.block_reasons);
-        if let Some(outcome) = self.outcome {
-            let count = |result: &str| {
-                self.actions
-                    .iter()
-                    .filter(|a| self.result(a) == result)
-                    .count()
-            };
-            payload["summary"] = json!({
-                "updated": count("updated"),
-                "restored": count("restored"),
-                "metadata_updated": count("metadata_updated"),
-                "kept_local": count("kept_local"),
-                "skipped_customized": count("skipped"),
-                "unchanged": count("unchanged"),
-                "blocked": count("blocked"),
-                "failed": count("failed"),
-            });
-            if let Some(failure) = &outcome.failure {
-                payload["error"] = json!(failure.message);
-                payload["retained_backups"] = json!(
-                    failure
-                        .retained
+        let (applied, summary, failure_message, recovery_paths, cleanup_warnings, synced) =
+            if let Some(outcome) = self.outcome {
+                let count = |result: &str| {
+                    self.actions
                         .iter()
-                        .map(|path| display_path(path))
-                        .collect::<Vec<_>>()
-                );
-            }
-            payload["cleanup_warnings"] = json!(outcome.cleanup_warnings);
-            payload["synced"] = json!(outcome.synced);
-        }
-        payload["next_actions"] = json!(self.top_next_actions());
-        payload
+                        .filter(|a| self.result(a) == result)
+                        .count()
+                };
+                let summary = json!({
+                    "updated": count("updated"),
+                    "restored": count("restored"),
+                    "metadata_updated": count("metadata_updated"),
+                    "kept_local": count("kept_local"),
+                    "skipped_customized": count("skipped"),
+                    "unchanged": count("unchanged"),
+                    "blocked": count("blocked"),
+                    "failed": count("failed"),
+                });
+                let (failure_message, recovery_paths) = match &outcome.failure {
+                    Some(failure) => (
+                        Some(failure.message.as_str()),
+                        failure
+                            .recovery_paths
+                            .iter()
+                            .map(|path| display_path(path))
+                            .collect(),
+                    ),
+                    None => (None, Vec::new()),
+                };
+                (
+                    Some(outcome.applied),
+                    Some(summary),
+                    failure_message,
+                    recovery_paths,
+                    Some(outcome.cleanup_warnings.as_slice()),
+                    Some(&outcome.synced),
+                )
+            } else {
+                (None, None, None, Vec::new(), None, None)
+            };
+        serde_json::to_value(JsonReport {
+            registry: self.resolution.meta(),
+            dry_run: self.dry_run,
+            applicable: !blocked,
+            applied,
+            blocked,
+            actions,
+            block_reasons: self.block_reasons,
+            summary,
+            failure_message,
+            recovery_paths,
+            cleanup_warnings,
+            synced,
+            next_actions: self.top_next_actions(),
+        })
+        .expect("JsonReport always serializes")
     }
 
     fn emit(&self, json: bool) {
@@ -1218,6 +1409,9 @@ impl Report<'_> {
         };
         if let Some(failure) = &outcome.failure {
             println!("FAILED: {}", failure.message);
+            for path in &failure.recovery_paths {
+                println!("  recovery: {}", display_path(path));
+            }
         } else if !outcome.applied {
             println!("Nothing written; resolve the blocked seed(s) above and re-run.");
         }
@@ -1264,12 +1458,15 @@ mod tests {
                 let stage = work.join(format!("stage-{name}"));
                 write_dir(&target, &format!("old-{name}"));
                 write_dir(&stage, &format!("new-{name}"));
+                let installed_hash = hash::hash_directory(&stage).unwrap();
                 SwapOp {
                     target,
                     stage,
                     backup: Some(work.join(format!("backup-{name}"))),
+                    recovery: work.join(format!("recovered-{name}")),
                     expected_hash: None,
                     expected_untracked: Vec::new(),
+                    installed_hash,
                     skill: name.into(),
                 }
             })
@@ -1323,7 +1520,7 @@ mod tests {
         .unwrap_err();
         assert!(!failure.rollback_failed, "{failure:?}");
         assert!(!failure.plan_changed);
-        assert!(failure.retained.is_empty());
+        assert!(failure.recovery_paths.is_empty());
         for (op, name) in setup.ops.iter().zip(["a", "b"]) {
             assert_eq!(read(&op.target), format!("old-{name}"));
             assert!(!op.backup.as_ref().unwrap().exists());
@@ -1361,7 +1558,7 @@ mod tests {
         assert!(failure.rollback_failed);
         assert!(!failure.plan_changed);
         let backup_a = setup.ops[0].backup.clone().unwrap();
-        assert_eq!(failure.retained, vec![backup_a.clone()]);
+        assert_eq!(failure.recovery_paths, vec![backup_a.clone()]);
         assert_eq!(read(&backup_a), "old-a");
         assert!(failure.message.contains(&display_path(&backup_a)));
         assert_eq!(read(&setup.ops[1].target), "old-b");
@@ -1377,7 +1574,7 @@ mod tests {
             run_swaps(&setup.ops, &mut rename, &mut |_| Ok(()), &mut || Ok(())).unwrap_err();
         assert!(failure.rollback_failed);
         let backup_b = setup.ops[1].backup.clone().unwrap();
-        assert_eq!(failure.retained, vec![backup_b.clone()]);
+        assert_eq!(failure.recovery_paths, vec![backup_b.clone()]);
         assert_eq!(read(&backup_b), "old-b");
         assert_eq!(read(&setup.ops[0].target), "old-a");
     }
@@ -1403,5 +1600,179 @@ mod tests {
         assert!(failure.plan_changed);
         assert_eq!(read(&setup.ops[0].target), "old-a");
         assert_eq!(read(&setup.ops[1].target), "old-b");
+    }
+
+    #[test]
+    fn rollback_preserves_concurrent_edit_instead_of_deleting_it() {
+        let setup = setup();
+        let mut verified = 0;
+        let first_target = setup.ops[0].target.clone();
+        let failure = run_swaps(
+            &setup.ops,
+            &mut |from, to| fs::rename(from, to),
+            &mut |_| {
+                verified += 1;
+                if verified == 2 {
+                    // Simulate a concurrent edit to the first already-swapped seed
+                    // right before the second seed fails verification.
+                    fs::write(first_target.join("concurrent.txt"), "keep-me").unwrap();
+                    Err("second seed changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut || panic!("commit must not run"),
+        )
+        .unwrap_err();
+        assert!(!failure.rollback_failed);
+        assert!(
+            !failure.plan_changed,
+            "concurrent-edit preservation must surface recovery_paths rather than silent plan_changed"
+        );
+        assert_eq!(failure.recovery_paths, vec![setup.ops[0].recovery.clone()]);
+        assert_eq!(read(&setup.ops[0].target), "old-a");
+        assert!(!setup.ops[0].target.join("concurrent.txt").exists());
+        assert_eq!(
+            fs::read_to_string(setup.ops[0].recovery.join("concurrent.txt")).unwrap(),
+            "keep-me"
+        );
+        assert!(
+            failure
+                .message
+                .contains(&display_path(&setup.ops[0].recovery))
+        );
+    }
+
+    #[test]
+    fn rollback_of_restore_preserves_concurrent_edit_and_untracks_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let skills = temp.path().join("skills");
+        let work = temp.path().join("work");
+        fs::create_dir_all(&skills).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let target = skills.join("a");
+        let stage = work.join("stage-a");
+        write_dir(&stage, "new-a");
+        let installed_hash = hash::hash_directory(&stage).unwrap();
+        let recovery = work.join("recovered-a");
+        let op = SwapOp {
+            target: target.clone(),
+            stage,
+            backup: None,
+            recovery: recovery.clone(),
+            expected_hash: None,
+            expected_untracked: Vec::new(),
+            installed_hash,
+            skill: "a".into(),
+        };
+        let failure = run_swaps(
+            &[op],
+            &mut |from, to| fs::rename(from, to),
+            &mut |_| Ok(()),
+            &mut || {
+                // Concurrent untracked edit in the newly restored seed before commit fails.
+                fs::create_dir_all(target.join(".omc")).unwrap();
+                fs::write(target.join(".omc/note.md"), "user-note").unwrap();
+                Err(Error::Manifest("injected commit failure".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(!failure.rollback_failed);
+        assert!(!target.exists(), "restored target should be removed");
+        assert_eq!(failure.recovery_paths, vec![recovery.clone()]);
+        assert_eq!(
+            fs::read_to_string(recovery.join(".omc/note.md")).unwrap(),
+            "user-note"
+        );
+    }
+
+    #[test]
+    fn same_plan_detects_changed_skills_root_target_path() {
+        let make = |dir: &str, parent: &str| Planned {
+            skill: "my-skills".into(),
+            kind: Kind::Update,
+            forced: false,
+            from_revision: Some("1.4.0".into()),
+            from_hash: Some("sha256:old".into()),
+            to_hash: "sha256:new".into(),
+            metadata_source_hash: None,
+            target_dir: PathBuf::from(dir),
+            target_parent_canonical: Some(PathBuf::from(parent)),
+            reason: None,
+            next_actions: Vec::new(),
+            untracked: Vec::new(),
+        };
+        let a = vec![make("/reg/skills/my-skills", "/reg/skills")];
+        let b = vec![make("/reg/other-skills/my-skills", "/reg/other-skills")];
+        let c = vec![make("/reg/skills/my-skills", "/external/repointed")];
+        assert!(same_plan(&a, &a));
+        assert!(!same_plan(&a, &b));
+        assert!(!same_plan(&a, &c));
+    }
+
+    #[test]
+    fn failure_report_uses_failure_message_and_recovery_paths_without_error_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest_path = temp.path().join(MANIFEST_FILE);
+        fs::write(
+            &manifest_path,
+            "schema_version = 1\nskills_root = \"skills\"\n",
+        )
+        .unwrap();
+        let resolution = root::resolve_root(Some(temp.path()), false).unwrap();
+        let actions = vec![Planned {
+            skill: "my-skills".into(),
+            kind: Kind::Update,
+            forced: false,
+            from_revision: Some("1.4.0".into()),
+            from_hash: Some("sha256:old".into()),
+            to_hash: "sha256:new".into(),
+            metadata_source_hash: None,
+            target_dir: temp.path().join("skills/my-skills"),
+            target_parent_canonical: None,
+            reason: None,
+            next_actions: Vec::new(),
+            untracked: Vec::new(),
+        }];
+
+        // Failure with recovery paths.
+        let recovery = temp.path().join("work/recovered-my-skills");
+        let outcome = Outcome::not_applied(Some(SwapFailure {
+            message: "rollback preserved concurrent edits".into(),
+            plan_changed: false,
+            rollback_failed: false,
+            recovery_paths: vec![recovery.clone()],
+        }));
+        let payload = Report {
+            resolution: &resolution,
+            dry_run: false,
+            actions: &actions,
+            block_reasons: &[],
+            outcome: Some(&outcome),
+        }
+        .json();
+        assert!(payload.get("error").is_none(), "{payload:#}");
+        assert!(payload.get("retained_backups").is_none(), "{payload:#}");
+        assert_eq!(
+            payload["failure_message"],
+            "rollback preserved concurrent edits"
+        );
+        assert_eq!(payload["recovery_paths"], json!([display_path(&recovery)]));
+        assert_eq!(payload["actions"][0]["result"], "failed");
+        assert_eq!(payload["summary"]["failed"], 1);
+
+        // Failure without recovery paths omits `recovery_paths`.
+        let outcome = Outcome::not_applied(Some(SwapFailure::simple("commit failed".into())));
+        let payload = Report {
+            resolution: &resolution,
+            dry_run: false,
+            actions: &actions,
+            block_reasons: &[],
+            outcome: Some(&outcome),
+        }
+        .json();
+        assert!(payload.get("error").is_none(), "{payload:#}");
+        assert_eq!(payload["failure_message"], "commit failed");
+        assert!(payload.get("recovery_paths").is_none(), "{payload:#}");
     }
 }

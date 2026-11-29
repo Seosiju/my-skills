@@ -86,20 +86,26 @@ pub fn run(args: &UpdateArgs) -> ExitCode {
 /// Read-only tip after a successful binary update: registry seeds recorded
 /// at an older version may have bundled updates. Any error skips it silently.
 fn print_post_update_seed_note(release_tag: &str) {
-    let Ok(resolution) = root::resolve_root(None, false) else {
-        return;
-    };
-    let Ok(manifest) = manifest::load_manifest(&resolution.root, &CliOverrides::default()) else {
-        return;
-    };
-    let names = seeds_older_than(&manifest, release_tag);
-    if !names.is_empty() {
-        println!(
-            "Note: registry seed skill(s) ({}) are from an older version.",
-            names.join(", ")
-        );
-        println!("      Run 'my-skills seed update --dry-run' to inspect updates.");
+    if let Some(note) = format_post_update_seed_note(release_tag) {
+        print!("{note}");
     }
+}
+
+fn format_post_update_seed_note(release_tag: &str) -> Option<String> {
+    let resolution = root::resolve_root(None, false).ok()?;
+    let manifest = manifest::load_manifest(&resolution.root, &CliOverrides::default()).ok()?;
+    format_seed_note_for_manifest(&manifest, release_tag)
+}
+
+fn format_seed_note_for_manifest(manifest: &Manifest, release_tag: &str) -> Option<String> {
+    let names = seeds_older_than(manifest, release_tag);
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Note: registry seed skill(s) ({}) are from an older version.\n      Run 'my-skills seed update --dry-run' to inspect updates.\n",
+        names.join(", ")
+    ))
 }
 
 /// Registered built-in seeds whose recorded revision is missing, not semver,
@@ -115,8 +121,9 @@ fn seeds_older_than(manifest: &Manifest, release_tag: &str) -> Vec<String> {
         .filter(|skill| !seeds::is_keep_local(&skill.main_source_hash))
         .filter(|skill| {
             skill.main_source_revision.is_empty()
-                || semver::Version::parse(&skill.main_source_revision)
-                    .map_or(true, |old| old < new_version)
+                || semver::Version::parse(&skill.main_source_revision).map_or(true, |old| {
+                    old.cmp_precedence(&new_version) == Ordering::Less
+                })
         })
         .map(|skill| skill.name.clone())
         .collect()
@@ -213,5 +220,56 @@ source_revision = "abc123"
             seeds_older_than(&manifest, "v1.5.4"),
             ["cli-inventory", "my-skills"]
         );
+    }
+
+    #[test]
+    fn compares_semver_precedence_ignoring_build_metadata() {
+        let manifest = manifest(
+            r#"
+[skills.cli-inventory]
+enabled = true
+source_type = "builtin-seed"
+source_revision = "1.5.4"
+source_hash = "sha256:abc"
+"#,
+        );
+        assert!(
+            seeds_older_than(&manifest, "v1.5.4+build.1").is_empty(),
+            "build metadata must not make 1.5.4 appear older than 1.5.4+build.1"
+        );
+        assert_eq!(
+            seeds_older_than(&manifest, "v1.5.5+build.1"),
+            ["cli-inventory"]
+        );
+    }
+
+    #[test]
+    fn formats_post_update_seed_note_skipping_keep_local() {
+        let manifest = manifest(
+            r#"
+[skills.cli-inventory]
+enabled = true
+source_type = "builtin-seed"
+source_revision = "1.5.3"
+source_hash = "sha256:abc"
+
+[skills.my-skills]
+enabled = true
+source_type = "builtin-seed"
+source_revision = "1.4.0"
+source_hash = "keep-local"
+"#,
+        );
+        let note = format_seed_note_for_manifest(&manifest, "v1.5.4").unwrap();
+        let first_line = note.lines().next().unwrap();
+        assert_eq!(
+            first_line,
+            "Note: registry seed skill(s) (cli-inventory) are from an older version."
+        );
+        assert!(
+            note.contains("Run 'my-skills seed update --dry-run' to inspect updates."),
+            "{note}"
+        );
+        assert!(!first_line.contains("my-skills"), "{note}");
     }
 }

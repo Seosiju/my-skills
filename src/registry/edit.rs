@@ -254,7 +254,13 @@ pub(crate) fn prepare_seed_metadata_locked(
     path: &Path,
     updates: &[SeedMetadataUpdate<'_>],
 ) -> Result<ManifestEdit> {
-    prepare_locked(path, None, |lines| {
+    if entry_kind(path)? != EntryKind::File {
+        return Err(Error::Refused(format!(
+            "manifest is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let edit = prepare_locked(path, None, |lines| {
         if updates.is_empty() {
             return Ok(false);
         }
@@ -296,7 +302,92 @@ pub(crate) fn prepare_seed_metadata_locked(
             }
         }
         Ok(true)
-    })
+    })?;
+    if !updates.is_empty() {
+        verify_seed_metadata_edit(path, &edit.before, &edit.after, updates)?;
+    }
+    Ok(edit)
+}
+
+fn verify_seed_metadata_edit(
+    path: &Path,
+    before: &str,
+    after: &str,
+    updates: &[SeedMetadataUpdate<'_>],
+) -> Result<()> {
+    let before_table: toml::Table = toml::from_str(before)
+        .map_err(|err| Error::Manifest(format!("invalid manifest {}: {err}", path.display())))?;
+    let after_table: toml::Table = toml::from_str(after)
+        .map_err(|err| Error::Manifest(format!("invalid edit to {}: {err}", path.display())))?;
+    let after_skills = after_table
+        .get("skills")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            Error::Manifest(format!(
+                "edited manifest {} is missing [skills]",
+                path.display()
+            ))
+        })?;
+    for update in updates {
+        let skill = after_skills
+            .get(update.skill)
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| {
+                Error::Manifest(format!(
+                    "manifest section [skills.{}] missing after edit in {}",
+                    update.skill,
+                    path.display()
+                ))
+            })?;
+        let hash_ok = match update.source_hash {
+            Some(expected) => {
+                skill.get("source_hash").and_then(toml::Value::as_str) == Some(expected)
+            }
+            None => !skill.contains_key("source_hash"),
+        };
+        if skill.get("source_type").and_then(toml::Value::as_str) != Some("builtin-seed")
+            || skill.get("source_revision").and_then(toml::Value::as_str) != Some(update.revision)
+            || !hash_ok
+        {
+            return Err(Error::Manifest(format!(
+                "manifest section [skills.{}] did not receive expected seed metadata in {}",
+                update.skill,
+                path.display()
+            )));
+        }
+    }
+    if before_table.len() != after_table.len() {
+        return Err(Error::Manifest(format!(
+            "unexpected top-level manifest change in {}",
+            path.display()
+        )));
+    }
+    for (key, value) in &after_table {
+        if key != "skills" && before_table.get(key) != Some(value) {
+            return Err(Error::Manifest(format!(
+                "unexpected manifest edit to [{key}] in {}",
+                path.display()
+            )));
+        }
+    }
+    let before_skills = before_table.get("skills").and_then(toml::Value::as_table);
+    if before_skills.map(toml::Table::len) != Some(after_skills.len()) {
+        return Err(Error::Manifest(format!(
+            "unexpected change to [skills] tables in {}",
+            path.display()
+        )));
+    }
+    for (name, value) in after_skills {
+        if !updates.iter().any(|update| update.skill == name)
+            && before_skills.and_then(|skills| skills.get(name)) != Some(value)
+        {
+            return Err(Error::Manifest(format!(
+                "unexpected manifest edit to [skills.{name}] in {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn register(
@@ -387,10 +478,39 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|err| Error::io(path, err))
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
 fn skill_section(lines: &[String], name: &str) -> Option<(usize, usize)> {
     let target = format!("skills.{name}");
     let mut headers = lines.iter().enumerate().filter_map(|(index, line)| {
-        let inner = line
+        let inner = strip_toml_comment(line)
             .trim_matches(python_whitespace)
             .strip_prefix('[')?
             .strip_suffix(']')?;
@@ -469,5 +589,99 @@ pub(crate) fn native_text(text: &str) -> String {
         text.replace('\n', "\r\n")
     } else {
         text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_metadata_edit_respects_commented_next_section_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("my-skills.toml");
+        fs::write(
+            &path,
+            "schema_version = 1\nskills_root = \"skills\"\n\n\
+             [skills.my-skills]\nenabled = true\n\n\
+             [skills.another] # next table\nenabled = true\n",
+        )
+        .unwrap();
+
+        let edit = prepare_seed_metadata_locked(
+            &path,
+            &[SeedMetadataUpdate {
+                skill: "my-skills",
+                revision: "1.5.4",
+                source_hash: Some("sha256:abc"),
+            }],
+        )
+        .unwrap();
+        edit.commit().unwrap();
+
+        let table: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let skills = table["skills"].as_table().unwrap();
+        let my_skills = skills["my-skills"].as_table().unwrap();
+        assert_eq!(my_skills["source_type"].as_str(), Some("builtin-seed"));
+        assert_eq!(my_skills["source_revision"].as_str(), Some("1.5.4"));
+        assert_eq!(my_skills["source_hash"].as_str(), Some("sha256:abc"));
+        let another = skills["another"].as_table().unwrap();
+        assert!(!another.contains_key("source_type"));
+        assert!(!another.contains_key("source_revision"));
+        assert!(!another.contains_key("source_hash"));
+    }
+
+    #[test]
+    fn seed_metadata_edit_rejects_multiline_string_spoofing_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("my-skills.toml");
+        fs::write(
+            &path,
+            "schema_version = 1\nskills_root = \"skills\"\n\n\
+             [skills.my-skills]\nenabled = true\nnote = \"\"\"\n[skills.fake]\n\"\"\"\n",
+        )
+        .unwrap();
+
+        let err = prepare_seed_metadata_locked(
+            &path,
+            &[SeedMetadataUpdate {
+                skill: "my-skills",
+                revision: "1.5.4",
+                source_hash: Some("sha256:abc"),
+            }],
+        )
+        .err()
+        .expect("edit that lands inside a multiline string must be rejected");
+        assert!(
+            err.to_string()
+                .contains("did not receive expected seed metadata"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_metadata_preflight_rejects_symlinked_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let link = dir.path().join("my-skills.toml");
+        fs::write(
+            &real,
+            "schema_version = 1\nskills_root = \"skills\"\n\n[skills.my-skills]\nenabled = true\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = prepare_seed_metadata_locked(
+            &link,
+            &[SeedMetadataUpdate {
+                skill: "my-skills",
+                revision: "1.5.4",
+                source_hash: Some("sha256:abc"),
+            }],
+        )
+        .err()
+        .expect("symlinked manifest must fail preflight");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 }

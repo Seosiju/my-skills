@@ -1106,6 +1106,576 @@ mod hosts_and_output {
     }
 }
 
+mod blind_review_regressions {
+    use std::fs::OpenOptions;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use fs4::FileExt;
+    use predicates::prelude::predicate;
+
+    use super::*;
+
+    #[test]
+    fn nested_git_inside_omc_pycache_and_uppercase_blocks_even_with_force() {
+        // `.omc/.git` must hard-block even with `--force`.
+        let env = Env::new();
+        let old = env.age("my-skills");
+        let omc_git = env.dir("my-skills").join(".omc/.git");
+        fs::create_dir_all(&omc_git).unwrap();
+        fs::write(omc_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let report = env.json(&["--force"], 1);
+        assert_eq!(
+            action(&report, "my-skills")["action"],
+            "block_seed_nested_git",
+            "{report:#}"
+        );
+        assert!(omc_git.join("HEAD").exists());
+        assert_eq!(env.hash("my-skills"), old);
+
+        // `__pycache__/.git` must hard-block both without and with `--force`.
+        let env = Env::new();
+        let old = env.age("cli-inventory");
+        let pycache_git = env.dir("cli-inventory").join("scripts/__pycache__/.git");
+        fs::create_dir_all(&pycache_git).unwrap();
+        fs::write(pycache_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        env.manifest(&[
+            section("cli-inventory", true, Some("1.4.0"), Some(&old)),
+            env.current("my-skills"),
+        ]);
+        for args in [&[][..], &["--force"][..]] {
+            let report = env.json(args, 1);
+            assert_eq!(
+                action(&report, "cli-inventory")["action"],
+                "block_seed_nested_git",
+                "{args:?}: {report:#}"
+            );
+            assert!(pycache_git.join("HEAD").exists());
+            assert_eq!(env.hash("cli-inventory"), old);
+        }
+
+        // Case-insensitive `.GIT` must hard-block even with `--force`.
+        let env = Env::new();
+        let old = env.age("my-skills");
+        let upper_git = env.dir("my-skills").join(".GIT");
+        fs::create_dir_all(&upper_git).unwrap();
+        fs::write(upper_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let report = env.json(&["--force"], 1);
+        assert_eq!(
+            action(&report, "my-skills")["action"],
+            "block_seed_nested_git",
+            "{report:#}"
+        );
+        assert!(upper_git.join("HEAD").exists());
+    }
+
+    #[test]
+    fn pycache_and_benign_cache_boundaries_match_hashing() {
+        // Non-bytecode file inside `__pycache__` triggers `block_seed_untracked_entries`.
+        let env = Env::new();
+        let old = env.age("cli-inventory");
+        let pycache = env.dir("cli-inventory").join("scripts/__pycache__");
+        fs::create_dir_all(&pycache).unwrap();
+        fs::write(pycache.join("notes.txt"), "keep me").unwrap();
+        env.manifest(&[
+            section("cli-inventory", true, Some("1.4.0"), Some(&old)),
+            env.current("my-skills"),
+        ]);
+        let report = env.json(&[], 1);
+        let row = action(&report, "cli-inventory");
+        assert_eq!(row["action"], "block_seed_untracked_entries", "{report:#}");
+        assert_eq!(
+            row["untracked"],
+            serde_json::json!(["scripts/__pycache__/notes.txt"])
+        );
+        assert!(pycache.join("notes.txt").exists());
+
+        // Symlink inside `__pycache__` triggers `block_seed_untracked_entries`.
+        #[cfg(unix)]
+        {
+            let env = Env::new();
+            let old = env.age("cli-inventory");
+            let pycache = env.dir("cli-inventory").join("scripts/__pycache__");
+            fs::create_dir_all(&pycache).unwrap();
+            let outside = env.fixture.root.join("outside/target.pyc");
+            fs::write(&outside, "target").unwrap();
+            std::os::unix::fs::symlink(&outside, pycache.join("link.pyc")).unwrap();
+            env.manifest(&[
+                section("cli-inventory", true, Some("1.4.0"), Some(&old)),
+                env.current("my-skills"),
+            ]);
+            let report = env.json(&[], 1);
+            let row = action(&report, "cli-inventory");
+            assert_eq!(row["action"], "block_seed_untracked_entries", "{report:#}");
+            assert_eq!(
+                row["untracked"],
+                serde_json::json!(["scripts/__pycache__/link.pyc"])
+            );
+        }
+
+        // `.DS_Store`, `__pycache__/*.pyc`, and `__pycache__/*.pyo` remain benign.
+        let env = Env::new();
+        let old = env.age("cli-inventory");
+        let dir = env.dir("cli-inventory");
+        fs::write(dir.join(".DS_Store"), "finder").unwrap();
+        fs::create_dir_all(dir.join("scripts/__pycache__")).unwrap();
+        fs::write(dir.join("scripts/__pycache__/scan.pyc"), "pyc").unwrap();
+        fs::write(dir.join("scripts/__pycache__/scan.pyo"), "pyo").unwrap();
+        env.manifest(&[
+            section("cli-inventory", true, Some("1.4.0"), Some(&old)),
+            env.current("my-skills"),
+        ]);
+        let report = env.json(&["--no-sync"], 0);
+        assert_eq!(action(&report, "cli-inventory")["action"], "update");
+        assert_eq!(action(&report, "cli-inventory")["forced"], false);
+        assert_eq!(env.hash("cli-inventory"), env.bundled("cli-inventory"));
+
+        // `Thumbs.db` and standalone `*.pyc` are hashed by `hash_directory`, so
+        // they are not treated as ignored benign caches.
+        for filename in ["Thumbs.db", "stray.pyc"] {
+            let env = Env::new();
+            let old = env.age("cli-inventory");
+            fs::write(env.dir("cli-inventory").join(filename), "extra").unwrap();
+            env.manifest(&[
+                section("cli-inventory", true, Some("1.4.0"), Some(&old)),
+                env.current("my-skills"),
+            ]);
+            let plan = env.json(&["--dry-run"], 0);
+            assert_eq!(
+                action(&plan, "cli-inventory")["action"],
+                "block_seed_customized",
+                "{filename}: {plan:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_keep_local_marker_is_preserved_when_bytes_match_bundled() {
+        let env = Env::new();
+        // Disk bytes match bundled, but manifest carries an older revision with `keep-local`.
+        env.manifest(&[
+            section("cli-inventory", true, Some("1.4.0"), Some("keep-local")),
+            section("my-skills", true, Some("1.4.0"), None),
+        ]);
+
+        // Bare `seed update` updates revision while preserving `keep-local`.
+        let report = env.json(&["--no-sync"], 0);
+        assert_eq!(
+            action(&report, "cli-inventory")["action"],
+            "metadata_update",
+            "{report:#}"
+        );
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_hash"].as_str(),
+            Some("keep-local")
+        );
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_revision"].as_str(),
+            Some(REV)
+        );
+        // Unmarked Current seed receives bundled hash as usual.
+        assert_eq!(
+            env.skill_config("my-skills")["source_hash"].as_str(),
+            Some(env.bundled("my-skills"))
+        );
+
+        // Once at current revision, bare `seed update` and `--keep-local` both keep `keep-local`.
+        let report = env.json(&["cli-inventory"], 0);
+        assert_eq!(action(&report, "cli-inventory")["action"], "unchanged");
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_hash"].as_str(),
+            Some("keep-local")
+        );
+
+        let report = env.json(&["cli-inventory", "--keep-local"], 0);
+        assert_eq!(action(&report, "cli-inventory")["action"], "unchanged");
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_hash"].as_str(),
+            Some("keep-local")
+        );
+
+        // Older revision + `--keep-local` also preserves `keep-local` on Current bytes.
+        env.manifest(&[
+            section("cli-inventory", true, Some("1.4.0"), Some("keep-local")),
+            section("my-skills", true, Some("1.4.0"), None),
+        ]);
+        let report = env.json(&["--keep-local"], 0);
+        assert_eq!(
+            action(&report, "cli-inventory")["action"],
+            "metadata_update"
+        );
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_hash"].as_str(),
+            Some("keep-local")
+        );
+        // Unmarked Current seed is still NEVER marked `keep-local` by `--keep-local`.
+        assert_eq!(
+            env.skill_config("my-skills")["source_hash"].as_str(),
+            Some(env.bundled("my-skills"))
+        );
+
+        // Explicit `--force` resets `keep-local` back to the bundled hash.
+        let report = env.json(&["cli-inventory", "--force", "--no-sync"], 0);
+        let row = action(&report, "cli-inventory");
+        assert_eq!(row["action"], "metadata_update", "{report:#}");
+        assert_eq!(row["forced"], true);
+        assert_eq!(
+            env.skill_config("cli-inventory")["source_hash"].as_str(),
+            Some(env.bundled("cli-inventory"))
+        );
+    }
+
+    fn acquire_state_lock(env: &Env) -> fs::File {
+        let lock_path = env.fixture.state().with_file_name("state.json.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        FileExt::try_lock(&file).unwrap();
+        file
+    }
+
+    fn wait_for_edit_lock(env: &Env) {
+        let edit_lock = env.fixture.registry.join("my-skills.toml.edit-lock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !edit_lock.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {} to appear",
+                edit_lock.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn state_lock_wait_catches_concurrent_set_root_override_and_skills_root_change() {
+        // 1. Concurrent `set-root` while `seed update` waits on `StateLock`.
+        let env = Env::new();
+        let old = env.age("my-skills");
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let other = env.fixture.root.join("other-registry");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("my-skills.toml"), common::MANIFEST).unwrap();
+
+        let state_lock = acquire_state_lock(&env);
+        let mut proc = env
+            .fixture
+            .process(assert_cmd::cargo::cargo_bin!("my-skills"));
+        proc.env_remove("MY_SKILLS_ROOT")
+            .args(["seed", "update", "--json", "--no-sync"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = proc.spawn().unwrap();
+        wait_for_edit_lock(&env);
+
+        env.fixture
+            .command()
+            .env_remove("MY_SKILLS_ROOT")
+            .arg("set-root")
+            .arg(&other)
+            .assert()
+            .success();
+        FileExt::unlock(&state_lock).unwrap();
+        drop(state_lock);
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["error"]["code"], "inactive_registry", "{report:#}");
+        assert_eq!(env.hash("my-skills"), old);
+
+        // 2. Concurrent `my-skills.local.toml` seed override while waiting on `StateLock`.
+        let env = Env::new();
+        let old = env.age("my-skills");
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let state_lock = acquire_state_lock(&env);
+        let mut proc = env
+            .fixture
+            .process(assert_cmd::cargo::cargo_bin!("my-skills"));
+        proc.args(["seed", "update", "--json", "--no-sync"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = proc.spawn().unwrap();
+        wait_for_edit_lock(&env);
+
+        fs::write(
+            env.fixture.registry.join("my-skills.local.toml"),
+            "[skills.my-skills]\nsource_hash = \"keep-local\"\n",
+        )
+        .unwrap();
+        FileExt::unlock(&state_lock).unwrap();
+        drop(state_lock);
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(kinds(&report), ["plan_changed"], "{report:#}");
+        assert_eq!(env.hash("my-skills"), old);
+
+        // 3. Concurrent `skills_root` change in `my-skills.local.toml` with identical
+        //    seed bytes under the new root still triggers `plan_changed`.
+        let env = Env::new();
+        let old = env.age("my-skills");
+        let alt_skills = env.fixture.registry.join("alt-skills");
+        copy_dir(&env.fixture.registry.join("skills"), &alt_skills);
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let state_lock = acquire_state_lock(&env);
+        let mut proc = env
+            .fixture
+            .process(assert_cmd::cargo::cargo_bin!("my-skills"));
+        proc.args(["seed", "update", "--json", "--no-sync"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = proc.spawn().unwrap();
+        wait_for_edit_lock(&env);
+
+        fs::write(
+            env.fixture.registry.join("my-skills.local.toml"),
+            "skills_root = \"alt-skills\"\n",
+        )
+        .unwrap();
+        FileExt::unlock(&state_lock).unwrap();
+        drop(state_lock);
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(kinds(&report), ["plan_changed"], "{report:#}");
+        assert_eq!(env.hash("my-skills"), old);
+        assert_eq!(hash_directory(&alt_skills.join("my-skills")).unwrap(), old);
+    }
+
+    #[test]
+    fn commented_next_table_and_symlinked_manifest_are_handled_safely() {
+        // `[skills.my-skills]` followed by `[skills.another] # comment` writes only to `my-skills`.
+        let env = Env::new();
+        env.legacy_cli_inventory();
+        env.manifest(&[
+            "\n[skills.cli-inventory]\nenabled = true\n".into(),
+            "\n[skills.another] # next table\nenabled = true\n".into(),
+        ]);
+        let report = env.json(&["cli-inventory", "--no-sync"], 0);
+        assert_eq!(action(&report, "cli-inventory")["result"], "updated");
+        let cli_cfg = env.skill_config("cli-inventory");
+        assert_eq!(cli_cfg["source_type"].as_str(), Some("builtin-seed"));
+        assert_eq!(cli_cfg["source_revision"].as_str(), Some(REV));
+        assert_eq!(
+            cli_cfg["source_hash"].as_str(),
+            Some(env.bundled("cli-inventory"))
+        );
+        let another = env.skill_config("another");
+        assert!(!another.contains_key("source_type"));
+        assert!(!another.contains_key("source_revision"));
+        assert!(!another.contains_key("source_hash"));
+
+        // Symlinked `my-skills.toml` fails during dry-run preflight (`block_seed_manifest_uneditable`).
+        #[cfg(unix)]
+        {
+            let env = Env::new();
+            let old = env.age("my-skills");
+            env.manifest(&[
+                env.current("cli-inventory"),
+                section("my-skills", true, Some("1.4.0"), Some(&old)),
+            ]);
+            let target = env.fixture.root.join("outside/real-manifest.toml");
+            fs::rename(env.fixture.manifest(), &target).unwrap();
+            std::os::unix::fs::symlink(&target, env.fixture.manifest()).unwrap();
+            let before = fs::read_to_string(&target).unwrap();
+
+            let plan = env.json(&["--dry-run"], 0);
+            assert_eq!(plan["applicable"], false, "{plan:#}");
+            assert_eq!(
+                action(&plan, "my-skills")["action"],
+                "block_seed_manifest_uneditable"
+            );
+
+            let report = env.json(&["--force", "--no-sync"], 1);
+            assert_eq!(report["applied"], false);
+            assert_eq!(
+                action(&report, "my-skills")["action"],
+                "block_seed_manifest_uneditable"
+            );
+            assert_eq!(env.hash("my-skills"), old);
+            assert_eq!(fs::read_to_string(&target).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn host_overlap_blocks_update_force_and_restore() {
+        // Direct `skills_root` pointing at the Claude host directory.
+        let env = Env::new();
+        let host_claude = env.fixture.host("claude");
+        copy_dir(&env.fixture.registry.join("skills"), &host_claude);
+        let host_seed = host_claude.join("my-skills");
+        let skill_md = host_seed.join("SKILL.md");
+        let mut text = fs::read_to_string(&skill_md).unwrap();
+        text.push_str("\nhost copy edit\n");
+        fs::write(&skill_md, text).unwrap();
+        let host_hash = hash_directory(&host_seed).unwrap();
+
+        let host_str = serde_json::to_string(&host_claude).unwrap();
+        let manifest_text = format!(
+            "schema_version = 1\nskills_root = {host_str}\n\n\
+             [targets.claude]\nenabled = true\npath = {host_str}\n{}{}",
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&host_hash)),
+        );
+        fs::write(env.fixture.manifest(), manifest_text).unwrap();
+
+        let plan = env.json(&["my-skills", "--force", "--dry-run"], 0);
+        assert_eq!(plan["applicable"], false, "{plan:#}");
+        assert_eq!(
+            action(&plan, "my-skills")["action"],
+            "block_seed_host_overlap"
+        );
+
+        let report = env.json(&["my-skills", "--force", "--no-sync"], 1);
+        assert_eq!(report["applied"], false, "{report:#}");
+        assert_eq!(
+            action(&report, "my-skills")["action"],
+            "block_seed_host_overlap"
+        );
+        assert_eq!(hash_directory(&host_seed).unwrap(), host_hash);
+
+        // Restore into an overlapping host directory is also blocked in dry-run and real run.
+        fs::remove_dir_all(&host_seed).unwrap();
+        let report = env.json(&["my-skills", "--no-sync"], 1);
+        assert_eq!(
+            action(&report, "my-skills")["action"],
+            "block_seed_host_overlap",
+            "{report:#}"
+        );
+        assert!(!host_seed.exists());
+
+        // Symlinked `skills/` pointing into the Claude host directory is also blocked.
+        let env = Env::new();
+        let host_claude = env.fixture.host("claude");
+        fs::create_dir_all(host_claude.parent().unwrap()).unwrap();
+        fs::rename(env.fixture.registry.join("skills"), &host_claude).unwrap();
+        link_dir(&host_claude, &env.fixture.registry.join("skills"));
+        let old = env.age("my-skills");
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+        let report = env.json(&["my-skills", "--force", "--no-sync"], 1);
+        assert_eq!(
+            action(&report, "my-skills")["action"],
+            "block_seed_host_overlap",
+            "{report:#}"
+        );
+        assert_eq!(hash_directory(&host_claude.join("my-skills")).unwrap(), old);
+    }
+
+    #[test]
+    fn symlinked_skills_root_and_temp_dir_do_not_leak_into_validate() {
+        let env = Env::new();
+        let external_parent = env.fixture.root.join("outside/linked-parent");
+        let external_skills = external_parent.join("real-skills");
+        fs::create_dir_all(&external_parent).unwrap();
+        fs::rename(env.fixture.registry.join("skills"), &external_skills).unwrap();
+        link_dir(&external_skills, &env.fixture.registry.join("skills"));
+        let old = env.age("my-skills");
+        env.manifest(&[
+            env.current("cli-inventory"),
+            section("my-skills", true, Some("1.4.0"), Some(&old)),
+        ]);
+
+        let report = env.json(&["--no-sync"], 0);
+        assert_eq!(action(&report, "my-skills")["result"], "updated");
+        assert!(
+            common::listing(&external_skills)
+                .iter()
+                .all(|name| !name.starts_with(".my-skills-seed-update-")),
+            "{:?}",
+            common::listing(&external_skills)
+        );
+        assert!(
+            common::listing(&external_parent)
+                .iter()
+                .all(|name| !name.starts_with(".my-skills-seed-update-")),
+            "{:?}",
+            common::listing(&external_parent)
+        );
+
+        // Even if a fallback or retained temp workspace lives inside `skills/`,
+        // `my-skills validate --json` ignores it completely.
+        fs::create_dir_all(
+            external_skills.join(".my-skills-seed-update-retained/backup-my-skills"),
+        )
+        .unwrap();
+        let validated = common::json(env.fixture.command().args(["validate", "--json"]));
+        assert_eq!(validated["ok"], true, "{validated:#}");
+        let names: Vec<&str> = validated["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["skill"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["cli-inventory", "my-skills"]);
+    }
+
+    #[test]
+    fn self_update_prints_post_update_seed_note_skipping_keep_local() {
+        let fixture = common::update::UpdateFixture::new();
+        fixture.next_release();
+        let candidate = fixture.compile_next_binary();
+        fixture.package(&candidate);
+
+        fs::write(
+            fixture.root.join("registry/my-skills.toml"),
+            "schema_version = 1\nskills_root = \"skills\"\n\n\
+             [skills.cli-inventory]\nenabled = true\nsource_type = \"builtin-seed\"\n\
+             source_revision = \"1.5.3\"\nsource_hash = \"sha256:abc\"\n\n\
+             [skills.my-skills]\nenabled = true\nsource_type = \"builtin-seed\"\n\
+             source_revision = \"1.4.0\"\nsource_hash = \"keep-local\"\n",
+        )
+        .unwrap();
+
+        let assert = fixture
+            .run(&["update"])
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "Updated: my-skills {}",
+                common::update::NEXT
+            )))
+            .stdout(predicate::str::contains(
+                "Note: registry seed skill(s) (cli-inventory) are from an older version.",
+            ))
+            .stdout(predicate::str::contains(
+                "Run 'my-skills seed update --dry-run' to inspect updates.",
+            ))
+            .stderr("");
+        let out = stdout(&assert);
+        assert!(
+            !out.contains("(cli-inventory, my-skills)") && !out.contains("(my-skills"),
+            "keep-local seed must not appear in post-update seed note:\n{out}"
+        );
+    }
+}
+
 // ------------------------------------------------------------- fixtures
 
 /// `cli-inventory` exactly as shipped in v1.4.0..=v1.5.0 (a known clean hash).
