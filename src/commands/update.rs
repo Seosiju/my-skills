@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use crate::cli::{Channel, UpdateArgs};
 use crate::platform::paths;
+use crate::registry::manifest::{self, CliOverrides, Manifest};
+use crate::registry::{root, seeds};
 use crate::update::{CURRENT_VERSION, UpdateDownload, latest_release};
 
 pub fn run(args: &UpdateArgs) -> ExitCode {
@@ -47,6 +49,7 @@ pub fn run(args: &UpdateArgs) -> ExitCode {
         Ordering::Less => {}
     }
 
+    let release_tag = release.tag.clone();
     let download = match UpdateDownload::new(release) {
         Ok(download) => download,
         Err(error) => return super::config_error(error),
@@ -70,11 +73,145 @@ pub fn run(args: &UpdateArgs) -> ExitCode {
                 ""
             };
             println!("Updated: {version}{suffix}");
+            print_post_update_seed_note(&release_tag);
             ExitCode::SUCCESS
         }
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// Read-only tip after a successful binary update: registry seeds recorded
+/// at an older version may have bundled updates. Any error skips it silently.
+fn print_post_update_seed_note(release_tag: &str) {
+    let Ok(resolution) = root::resolve_root(None, false) else {
+        return;
+    };
+    let Ok(manifest) = manifest::load_manifest(&resolution.root, &CliOverrides::default()) else {
+        return;
+    };
+    let names = seeds_older_than(&manifest, release_tag);
+    if !names.is_empty() {
+        println!(
+            "Note: registry seed skill(s) ({}) are from an older version.",
+            names.join(", ")
+        );
+        println!("      Run 'my-skills seed update --dry-run' to inspect updates.");
+    }
+}
+
+/// Registered built-in seeds whose recorded revision is missing, not semver,
+/// or older than `release_tag`. Seeds kept with `--keep-local` are skipped.
+fn seeds_older_than(manifest: &Manifest, release_tag: &str) -> Vec<String> {
+    let Ok(new_version) = semver::Version::parse(release_tag.trim_start_matches('v')) else {
+        return Vec::new();
+    };
+    manifest
+        .skills
+        .values()
+        .filter(|skill| seeds::is_registered_builtin_seed(skill))
+        .filter(|skill| !seeds::is_keep_local(&skill.main_source_hash))
+        .filter(|skill| {
+            skill.main_source_revision.is_empty()
+                || semver::Version::parse(&skill.main_source_revision)
+                    .map_or(true, |old| old < new_version)
+        })
+        .map(|skill| skill.name.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn manifest(seeds: &str) -> Manifest {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(manifest::MANIFEST_FILE),
+            format!("schema_version = 1\nskills_root = \"skills\"\n{seeds}"),
+        )
+        .unwrap();
+        manifest::load_manifest(temp.path(), &CliOverrides::default()).unwrap()
+    }
+
+    const BOTH: &str = r#"
+[skills.cli-inventory]
+enabled = true
+source_type = "builtin-seed"
+source_revision = "1.5.3"
+source_hash = "sha256:abc"
+
+[skills.my-skills]
+enabled = true
+source_type = "builtin-seed"
+source_revision = "1.5.2"
+"#;
+
+    #[test]
+    fn reports_seeds_recorded_at_an_older_version() {
+        let manifest = manifest(BOTH);
+        assert_eq!(
+            seeds_older_than(&manifest, "v1.5.4"),
+            ["cli-inventory", "my-skills"]
+        );
+        assert_eq!(seeds_older_than(&manifest, "v1.5.3"), ["my-skills"]);
+    }
+
+    #[test]
+    fn skips_seeds_at_or_ahead_of_the_release() {
+        let manifest = manifest(BOTH);
+        assert!(seeds_older_than(&manifest, "v1.5.2").is_empty());
+        assert!(seeds_older_than(&manifest, "v1.0.0").is_empty());
+    }
+
+    #[test]
+    fn skips_non_semver_release_tags() {
+        let manifest = manifest(BOTH);
+        assert!(seeds_older_than(&manifest, "main").is_empty());
+        assert!(seeds_older_than(&manifest, "v1.invalid").is_empty());
+    }
+
+    #[test]
+    fn skips_keep_local_and_non_seed_skills() {
+        let manifest = manifest(
+            r#"
+[skills.cli-inventory]
+enabled = true
+source_revision = "1.4.0"
+source_hash = "keep-local"
+
+[skills.my-skills]
+enabled = true
+source_type = "canonical"
+source_revision = "1.4.0"
+
+[skills.other]
+enabled = true
+source_revision = "1.4.0"
+"#,
+        );
+        assert!(seeds_older_than(&manifest, "v1.5.4").is_empty());
+    }
+
+    #[test]
+    fn reports_seeds_without_a_semver_revision() {
+        let manifest = manifest(
+            r#"
+[skills.cli-inventory]
+enabled = true
+
+[skills.my-skills]
+enabled = true
+source_revision = "abc123"
+"#,
+        );
+        assert_eq!(
+            seeds_older_than(&manifest, "v1.5.4"),
+            ["cli-inventory", "my-skills"]
+        );
     }
 }
