@@ -82,6 +82,32 @@ explicitly approved canonical overwrite. Success JSON includes `canonical_path`,
 `enabled`, `adopted_host`, and `synced` when immediate sync runs. Blocked
 imports return exit 1 with a reason.
 
+## Built-in seeds
+
+- `my-skills seed status [--json]` checks registered built-in seeds
+  (`cli-inventory`, `my-skills`) against the CLI's bundled copies and reports
+  `status`, `locally_modified`, and `can_update_cleanly` (read-only).
+- `my-skills seed diff <name> [--patch] [--json]` compares the registry copy
+  (`a/`) against the bundled seed (`b/`) without writing. Exit `0` means
+  identical, `1` means differences or missing, and `2` means an error.
+- `my-skills seed update [name...] [--dry-run] [--force] [--keep-local] [--no-sync] [--json]`
+  updates clean built-in seeds atomically and immediately syncs updated or
+  restored enabled skills to copy-mode hosts (pass `--no-sync` to skip).
+  Customized, unverified, or untracked-entry seeds return `BLOCKED` by default;
+  bare `seed update` also blocks on a missing seed instead of recreating it
+  silently (name the skill explicitly to restore it).
+- `--keep-local` records a sticky `source_hash = "keep-local"` marker for the
+  current CLI version so future updates never overwrite local edits and
+  `my-skills update` skips the seed tip (unmodified `current` seeds stay clean).
+- `--force` overrides customized, unverified, or non-benign untracked entries
+  for named skills or all registered built-in seeds (at most 2). It never
+  overrides symlinks, non-directories, nested `.git`, `my-skills.local.toml`
+  seed overrides, read errors, or uneditable manifests.
+- Agent merge workflow when a seed is `BLOCKED`: run
+  `my-skills seed diff <name> --patch`, merge desired upstream edits into the
+  canonical skill, then run `my-skills seed update <name> --keep-local` (or
+  propose `--force` if the user wants the bundled copy as-is).
+
 ## Usage and configuration errors
 
 Exit 2 with `--json` returns `error: {code, message, hint}` for usage and
