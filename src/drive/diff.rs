@@ -5,11 +5,10 @@ use std::io::{self, Read};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use walkdir::WalkDir;
 
-use crate::drive::hash::{hash_directory, hash_file};
+use crate::drive::hash::{hash_bytes_lf, hash_directory, hash_file};
 use crate::drive::ignore::{IGNORED_DIRS, is_ignored};
 use crate::drive::link::{self, EntryKind};
 use crate::drive::plan::Status;
@@ -68,7 +67,7 @@ pub fn compare_entries_lf<'a>(
     let source = if canonical.is_dir() {
         inventory(canonical, |path| {
             let bytes = fs::read(path).map_err(|err| Error::io(path, err))?;
-            Ok(hash_lf(&bytes))
+            Ok(hash_bytes_lf(&bytes))
         })?
     } else {
         BTreeMap::new()
@@ -80,25 +79,12 @@ pub fn compare_entries_lf<'a>(
                 name.to_owned(),
                 FileEntry {
                     source: FileSource::Bundled(bytes),
-                    hash: hash_lf(bytes),
+                    hash: hash_bytes_lf(bytes),
                 },
             )
         })
         .collect();
     compare_inventories(&source, &dest, include_patch, true)
-}
-
-fn hash_lf(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        if let Some(content) = line.strip_suffix(b"\r\n") {
-            hasher.update(content);
-            hasher.update(b"\n");
-        } else {
-            hasher.update(line);
-        }
-    }
-    format!("{:x}", hasher.finalize())
 }
 
 fn compare_inventories(

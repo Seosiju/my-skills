@@ -22,6 +22,12 @@ pub fn run(args: &SeedArgs) -> ExitCode {
     }
 }
 
+#[derive(Serialize)]
+struct StatusReport {
+    registry: RegistryMeta,
+    seeds: Vec<SeedStatus>,
+}
+
 fn run_status(args: &SeedStatusArgs) -> ExitCode {
     let (manifest, resolution) = match root::load_manifest_resolved(&CliOverrides::default(), false)
     {
@@ -30,9 +36,13 @@ fn run_status(args: &SeedStatusArgs) -> ExitCode {
     };
     let seeds = seeds::inspect_seeds(&manifest);
     if args.json {
+        let report = StatusReport {
+            registry: resolution.meta(),
+            seeds,
+        };
         println!(
             "{}",
-            serde_json::json!({"registry": resolution.meta(), "seeds": seeds})
+            serde_json::to_string_pretty(&report).expect("seed status report is serializable")
         );
     } else if seeds.is_empty() {
         println!("No registered built-in seed skills found.");
@@ -49,6 +59,8 @@ struct DiffReport {
     seed: SeedStatus,
     different: bool,
     files: FileChanges,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    untracked: Vec<String>,
     patch: Option<String>,
 }
 
@@ -62,6 +74,11 @@ fn run_diff(args: &SeedDiffArgs) -> ExitCode {
         Ok(report) => report,
         Err(err) => return config_error(err),
     };
+    if report.seed.status == SeedFreshness::Error {
+        if let Some(error) = &report.seed.error {
+            eprintln!("error: {error}");
+        }
+    }
     if args.json {
         println!(
             "{}",
@@ -103,6 +120,13 @@ fn compare(manifest: &Manifest, registry: RegistryMeta, args: &SeedDiffArgs) -> 
     };
     let (files, patch) =
         compare_entries_lf(&canonical, seeds::bundled_entries(&skill.name), args.patch)?;
+    let untracked = if canonical.is_dir() {
+        seeds::find_untracked_entries(&canonical, &skill.name)
+            .map(|entries| entries.paths)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let different =
         !files.is_empty() || matches!(seed.status, SeedFreshness::Missing | SeedFreshness::Error);
     Ok(DiffReport {
@@ -110,6 +134,7 @@ fn compare(manifest: &Manifest, registry: RegistryMeta, args: &SeedDiffArgs) -> 
         seed,
         different,
         files,
+        untracked,
         patch,
     })
 }
@@ -130,6 +155,11 @@ impl DiffReport {
         );
         if !self.different {
             println!("Up to date with bundled seed {revision}.");
+            for name in &self.untracked {
+                println!(
+                    "  untracked (not hashed; inspect with 'my-skills seed update --dry-run'): {name}"
+                );
+            }
             return;
         }
         if let Some(error) = &self.seed.error {
@@ -139,6 +169,10 @@ impl DiffReport {
             ("added (update would add)", &self.files.added),
             ("removed (update would remove)", &self.files.removed),
             ("modified", &self.files.modified),
+            (
+                "untracked (not hashed; inspect with 'my-skills seed update --dry-run')",
+                &self.untracked,
+            ),
         ] {
             for name in names {
                 println!("  {label}: {name}");
