@@ -749,6 +749,10 @@ struct SwapOp {
     /// Expected hash of the newly installed bundled seed (verified before
     /// discarding `target` during rollback).
     installed_hash: String,
+    /// Expected per-file permission snapshot of the newly installed seed
+    /// (verified before discarding `target` during rollback so concurrent
+    /// chmod edits are preserved).
+    installed_modes: BTreeMap<String, u32>,
     skill: String,
 }
 
@@ -833,12 +837,18 @@ fn apply_changes(
     if file_actions.iter().any(|a| a.kind == Kind::Restore) {
         fs::create_dir_all(&skills_dir).map_err(|err| fail(Error::io(&skills_dir, err)))?;
     }
-    let work = work_dir(&skills_dir, manifest).map_err(fail)?;
+    // Pin the validated physical skills directory so repointing a skills_root
+    // symlink after staging begins cannot redirect swaps or rollback into a host.
+    let pinned_skills_dir =
+        fs::canonicalize(&skills_dir).map_err(|err| fail(Error::io(&skills_dir, err)))?;
+    check_outside_hosts(manifest, &pinned_skills_dir, &pinned_skills_dir).map_err(fail)?;
+    let work = work_dir(&pinned_skills_dir, manifest).map_err(fail)?;
     import::ensure_outside_hosts(work.path(), import::target_paths(manifest)).map_err(fail)?;
 
     let mut ops = Vec::with_capacity(file_actions.len());
     for action in &file_actions {
-        let target = manifest.skill_dir(&action.skill);
+        let target = pinned_skills_dir.join(&action.skill);
+        check_outside_hosts(manifest, &pinned_skills_dir, &target).map_err(fail)?;
         let stage = work.path().join(format!("stage-{}", action.skill));
         seeds::write_seed_to_dir(&action.skill, &stage).map_err(fail)?;
         if action.kind == Kind::Update {
@@ -851,6 +861,7 @@ fn apply_changes(
                 action.skill, action.to_hash
             )));
         }
+        let installed_modes = snapshot_file_modes(&stage).map_err(fail)?;
         ops.push(SwapOp {
             backup: (action.kind == Kind::Update)
                 .then(|| work.path().join(format!("backup-{}", action.skill))),
@@ -860,6 +871,7 @@ fn apply_changes(
             expected_hash: action.from_hash.clone(),
             expected_untracked: action.untracked.clone(),
             installed_hash: action.to_hash.clone(),
+            installed_modes,
             skill: action.skill.clone(),
         });
     }
@@ -1047,6 +1059,59 @@ fn run_swaps(
     Ok(())
 }
 
+fn snapshot_file_modes(root: &Path) -> Result<BTreeMap<String, u32>> {
+    use crate::drive::ignore::{IGNORED_DIRS, is_ignored};
+    use std::path::MAIN_SEPARATOR;
+    use walkdir::WalkDir;
+
+    let mut modes = BTreeMap::new();
+    let entries = WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|entry| !IGNORED_DIRS.iter().any(|name| entry.file_name() == *name));
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            let path = err.path().unwrap_or(root).to_path_buf();
+            let source = err
+                .into_io_error()
+                .unwrap_or_else(|| io::Error::other("filesystem loop while walking directory"));
+            Error::io(path, source)
+        })?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .expect("entry is under root");
+        if is_ignored(rel) {
+            continue;
+        }
+        let name = rel
+            .to_str()
+            .ok_or_else(|| {
+                Error::io(
+                    entry.path(),
+                    io::Error::new(io::ErrorKind::InvalidData, "file path is not valid UTF-8"),
+                )
+            })?
+            .replace(MAIN_SEPARATOR, "/");
+        let meta =
+            fs::symlink_metadata(entry.path()).map_err(|err| Error::io(entry.path(), err))?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let mode = u32::from(meta.permissions().readonly());
+        modes.insert(name, mode);
+    }
+    Ok(modes)
+}
+
 fn target_matches_installed(op: &SwapOp) -> bool {
     if !matches!(entry_kind(&op.target), Ok(EntryKind::Dir)) {
         return false;
@@ -1054,7 +1119,12 @@ fn target_matches_installed(op: &SwapOp) -> bool {
     if hash::hash_directory(&op.target).ok().as_deref() != Some(op.installed_hash.as_str()) {
         return false;
     }
-    seeds::find_untracked_entries(&op.target, &op.skill).is_ok_and(|untracked| untracked.is_empty())
+    if !seeds::find_untracked_entries(&op.target, &op.skill)
+        .is_ok_and(|untracked| untracked.is_empty())
+    {
+        return false;
+    }
+    snapshot_file_modes(&op.target).ok().as_ref() == Some(&op.installed_modes)
 }
 
 fn rollback(
@@ -1459,6 +1529,7 @@ mod tests {
                 write_dir(&target, &format!("old-{name}"));
                 write_dir(&stage, &format!("new-{name}"));
                 let installed_hash = hash::hash_directory(&stage).unwrap();
+                let installed_modes = snapshot_file_modes(&stage).unwrap();
                 SwapOp {
                     target,
                     stage,
@@ -1467,6 +1538,7 @@ mod tests {
                     expected_hash: None,
                     expected_untracked: Vec::new(),
                     installed_hash,
+                    installed_modes,
                     skill: name.into(),
                 }
             })
@@ -1654,6 +1726,7 @@ mod tests {
         let stage = work.join("stage-a");
         write_dir(&stage, "new-a");
         let installed_hash = hash::hash_directory(&stage).unwrap();
+        let installed_modes = snapshot_file_modes(&stage).unwrap();
         let recovery = work.join("recovered-a");
         let op = SwapOp {
             target: target.clone(),
@@ -1663,6 +1736,7 @@ mod tests {
             expected_hash: None,
             expected_untracked: Vec::new(),
             installed_hash,
+            installed_modes,
             skill: "a".into(),
         };
         let failure = run_swaps(
@@ -1774,5 +1848,93 @@ mod tests {
         assert!(payload.get("error").is_none(), "{payload:#}");
         assert_eq!(payload["failure_message"], "commit failed");
         assert!(payload.get("recovery_paths").is_none(), "{payload:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_concurrent_permission_edit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let setup = setup();
+        let mut verified = 0;
+        let first_file = setup.ops[0].target.join("SKILL.md");
+        let failure = run_swaps(
+            &setup.ops,
+            &mut |from, to| fs::rename(from, to),
+            &mut |_| {
+                verified += 1;
+                if verified == 2 {
+                    // Concurrent chmod on the first already-swapped seed before
+                    // the second seed fails pre-swap verification.
+                    let mut perms = fs::metadata(&first_file).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&first_file, perms).unwrap();
+                    Err("second seed changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut || panic!("commit must not run after failed second verify"),
+        )
+        .unwrap_err();
+        assert!(!failure.rollback_failed);
+        assert!(!failure.plan_changed);
+        assert_eq!(failure.recovery_paths, vec![setup.ops[0].recovery.clone()]);
+        assert_eq!(read(&setup.ops[0].target), "old-a");
+        let recovered_mode = fs::metadata(setup.ops[0].recovery.join("SKILL.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(recovered_mode, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_physical_skills_dir_ignores_repointed_skills_root_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_skills = temp.path().join("real-skills");
+        let host_dir = temp.path().join("host-claude");
+        let skills_link = temp.path().join("skills-link");
+        fs::create_dir_all(&real_skills).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+        write_dir(&real_skills.join("a"), "old-a");
+        write_dir(&host_dir.join("a"), "host-original");
+        std::os::unix::fs::symlink(&real_skills, &skills_link).unwrap();
+
+        // Pin the physical directory before any repointing occurs.
+        let pinned = fs::canonicalize(&skills_link).unwrap();
+        let work = temp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let stage = work.join("stage-a");
+        write_dir(&stage, "new-a");
+        let installed_hash = hash::hash_directory(&stage).unwrap();
+        let installed_modes = snapshot_file_modes(&stage).unwrap();
+        let op = SwapOp {
+            target: pinned.join("a"),
+            stage,
+            backup: Some(work.join("backup-a")),
+            recovery: work.join("recovered-a"),
+            expected_hash: None,
+            expected_untracked: Vec::new(),
+            installed_hash,
+            installed_modes,
+            skill: "a".into(),
+        };
+
+        // Repoint skills_link to host_dir after staging begins.
+        fs::remove_file(&skills_link).unwrap();
+        std::os::unix::fs::symlink(&host_dir, &skills_link).unwrap();
+
+        run_swaps(
+            &[op],
+            &mut |from, to| fs::rename(from, to),
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(read(&real_skills.join("a")), "new-a");
+        assert_eq!(read(&host_dir.join("a")), "host-original");
     }
 }

@@ -319,6 +319,7 @@ fn verify_seed_metadata_edit(
         .map_err(|err| Error::Manifest(format!("invalid manifest {}: {err}", path.display())))?;
     let after_table: toml::Table = toml::from_str(after)
         .map_err(|err| Error::Manifest(format!("invalid edit to {}: {err}", path.display())))?;
+    let before_skills = before_table.get("skills").and_then(toml::Value::as_table);
     let after_skills = after_table
         .get("skills")
         .and_then(toml::Value::as_table)
@@ -329,6 +330,16 @@ fn verify_seed_metadata_edit(
             ))
         })?;
     for update in updates {
+        let before_skill = before_skills
+            .and_then(|skills| skills.get(update.skill))
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| {
+                Error::Manifest(format!(
+                    "manifest section [skills.{}] missing before edit in {}",
+                    update.skill,
+                    path.display()
+                ))
+            })?;
         let skill = after_skills
             .get(update.skill)
             .and_then(toml::Value::as_table)
@@ -355,6 +366,26 @@ fn verify_seed_metadata_edit(
                 path.display()
             )));
         }
+        let is_seed_meta =
+            |key: &str| matches!(key, "source_type" | "source_revision" | "source_hash");
+        for (key, value) in before_skill {
+            if !is_seed_meta(key) && skill.get(key) != Some(value) {
+                return Err(Error::Manifest(format!(
+                    "unexpected manifest edit to [skills.{}].{key} in {}",
+                    update.skill,
+                    path.display()
+                )));
+            }
+        }
+        for (key, value) in skill {
+            if !is_seed_meta(key) && before_skill.get(key) != Some(value) {
+                return Err(Error::Manifest(format!(
+                    "unexpected manifest edit to [skills.{}].{key} in {}",
+                    update.skill,
+                    path.display()
+                )));
+            }
+        }
     }
     if before_table.len() != after_table.len() {
         return Err(Error::Manifest(format!(
@@ -370,7 +401,6 @@ fn verify_seed_metadata_edit(
             )));
         }
     }
-    let before_skills = before_table.get("skills").and_then(toml::Value::as_table);
     if before_skills.map(toml::Table::len) != Some(after_skills.len()) {
         return Err(Error::Manifest(format!(
             "unexpected change to [skills] tables in {}",
@@ -507,9 +537,99 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+/// Returns a boolean per line indicating whether the line begins outside any
+/// TOML multiline string (`"""..."""` or `'''...'''`).
+fn lines_outside_multiline(lines: &[String]) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Multiline {
+        Basic,
+        Literal,
+    }
+    let mut state: Option<Multiline> = None;
+    let mut outside = Vec::with_capacity(lines.len());
+    for line in lines {
+        outside.push(state.is_none());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_single_basic = false;
+        let mut in_single_literal = false;
+        while i < bytes.len() {
+            match state {
+                Some(Multiline::Basic) => {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                        // In TOML, up to two extra quotes can immediately precede the closing """.
+                        let mut q = i;
+                        while q < bytes.len() && bytes[q] == b'"' {
+                            q += 1;
+                        }
+                        state = None;
+                        i = q;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Some(Multiline::Literal) => {
+                    if bytes[i..].starts_with(b"'''") {
+                        let mut q = i;
+                        while q < bytes.len() && bytes[q] == b'\'' {
+                            q += 1;
+                        }
+                        state = None;
+                        i = q;
+                    } else {
+                        i += 1;
+                    }
+                }
+                None if in_single_basic => {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        in_single_basic = false;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                None if in_single_literal => {
+                    if bytes[i] == b'\'' {
+                        in_single_literal = false;
+                    }
+                    i += 1;
+                }
+                None => {
+                    if bytes[i] == b'#' {
+                        break;
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                        state = Some(Multiline::Basic);
+                        i += 3;
+                    } else if bytes[i..].starts_with(b"'''") {
+                        state = Some(Multiline::Literal);
+                        i += 3;
+                    } else if bytes[i] == b'"' {
+                        in_single_basic = true;
+                        i += 1;
+                    } else if bytes[i] == b'\'' {
+                        in_single_literal = true;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    outside
+}
+
 fn skill_section(lines: &[String], name: &str) -> Option<(usize, usize)> {
     let target = format!("skills.{name}");
+    let outside = lines_outside_multiline(lines);
     let mut headers = lines.iter().enumerate().filter_map(|(index, line)| {
+        if !outside[index] {
+            return None;
+        }
         let inner = strip_toml_comment(line)
             .trim_matches(python_whitespace)
             .strip_prefix('[')?
@@ -521,51 +641,63 @@ fn skill_section(lines: &[String], name: &str) -> Option<(usize, usize)> {
 }
 
 fn set_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: String) {
-    let is_key = |line: &String| {
-        line.trim_start_matches(python_whitespace)
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
+    let outside = lines_outside_multiline(lines);
+    let is_key = |index: usize, line: &String| {
+        outside[index]
+            && line
+                .trim_start_matches(python_whitespace)
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
     };
-    if let Some(line) = lines[start..end].iter_mut().find(|line| is_key(line)) {
-        *line = value;
+    if let Some(index) = (start..end).find(|&index| is_key(index, &lines[index])) {
+        lines[index] = value;
     } else {
         lines.insert(end, value);
     }
 }
 
 /// Like `set_key`, but when adding a new key, inserts it immediately after the
-/// last non-blank, non-comment line of the section so trailing blank lines and
-/// comments belonging to the next section stay untouched.
+/// last non-blank, non-comment line of the section (never inside a multiline
+/// value) so trailing blank lines and comments belonging to the next section
+/// stay untouched.
 #[allow(dead_code)]
 fn set_key_in_section(lines: &mut Vec<String>, start: usize, end: usize, key: &str, value: String) {
-    let is_key = |line: &String| {
-        line.trim_start_matches(python_whitespace)
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
+    let outside = lines_outside_multiline(lines);
+    let is_key = |index: usize, line: &String| {
+        outside[index]
+            && line
+                .trim_start_matches(python_whitespace)
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
     };
-    if let Some(line) = lines[start..end].iter_mut().find(|line| is_key(line)) {
-        *line = value;
+    if let Some(index) = (start..end).find(|&index| is_key(index, &lines[index])) {
+        lines[index] = value;
         return;
     }
-    let insert_at = lines[start..end]
-        .iter()
-        .rposition(|line| {
-            let trimmed = line.trim_matches(python_whitespace);
+    let insert_at = (start..end)
+        .rfind(|&index| {
+            if !outside[index] {
+                return true;
+            }
+            let trimmed = lines[index].trim_matches(python_whitespace);
             !trimmed.is_empty() && !trimmed.starts_with('#')
         })
-        .map_or(start, |offset| start + offset + 1);
+        .map_or(start, |index| index + 1);
     lines.insert(insert_at, value);
 }
 
 #[allow(dead_code)]
 fn remove_key(lines: &mut Vec<String>, start: usize, end: usize, key: &str) {
-    let is_key = |line: &String| {
-        line.trim_start_matches(python_whitespace)
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
+    let outside = lines_outside_multiline(lines);
+    let is_key = |index: usize, line: &String| {
+        outside[index]
+            && line
+                .trim_start_matches(python_whitespace)
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start_matches(python_whitespace).starts_with('='))
     };
-    if let Some(offset) = lines[start..end].iter().position(is_key) {
-        lines.remove(start + offset);
+    if let Some(index) = (start..end).find(|&index| is_key(index, &lines[index])) {
+        lines.remove(index);
     }
 }
 
@@ -632,17 +764,25 @@ mod tests {
     }
 
     #[test]
-    fn seed_metadata_edit_rejects_multiline_string_spoofing_header() {
+    fn seed_metadata_and_enabled_edits_ignore_multiline_string_contents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("my-skills.toml");
         fs::write(
             &path,
             "schema_version = 1\nskills_root = \"skills\"\n\n\
-             [skills.my-skills]\nenabled = true\nnote = \"\"\"\n[skills.fake]\n\"\"\"\n",
+             [skills.my-skills]\n\
+             note = \"\"\"\n\
+             [skills.fake] # example\n\
+             source_type = \"keep-this-user-text\"\n\
+             \"\"\"\n\
+             enabled = true\n\
+             source_type = \"builtin-seed\"\n",
         )
         .unwrap();
 
-        let err = prepare_seed_metadata_locked(
+        // Both seed metadata edits and enable/disable must ignore lines inside
+        // multiline strings and preserve the user's note untouched.
+        let edit = prepare_seed_metadata_locked(
             &path,
             &[SeedMetadataUpdate {
                 skill: "my-skills",
@@ -650,13 +790,20 @@ mod tests {
                 source_hash: Some("sha256:abc"),
             }],
         )
-        .err()
-        .expect("edit that lands inside a multiline string must be rejected");
-        assert!(
-            err.to_string()
-                .contains("did not receive expected seed metadata"),
-            "{err}"
+        .unwrap();
+        edit.commit().unwrap();
+        set_skill_enabled(&path, "my-skills", false).unwrap();
+
+        let table: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let my_skills = table["skills"]["my-skills"].as_table().unwrap();
+        assert_eq!(my_skills["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            my_skills["note"].as_str(),
+            Some("[skills.fake] # example\nsource_type = \"keep-this-user-text\"\n")
         );
+        assert_eq!(my_skills["source_type"].as_str(), Some("builtin-seed"));
+        assert_eq!(my_skills["source_revision"].as_str(), Some("1.5.4"));
+        assert_eq!(my_skills["source_hash"].as_str(), Some("sha256:abc"));
     }
 
     #[cfg(unix)]
