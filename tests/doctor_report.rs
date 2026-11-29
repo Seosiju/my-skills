@@ -63,6 +63,8 @@ mod doctor_report {
         "[skills.example]\nenabled = true\nhosts = [\"codex\"]\n",
         "[skills.disabled]\nenabled = false\nhosts = [\"codex\"]\n"
     );
+    const SEED_HINT: &str =
+        "  hint: run 'my-skills seed diff <skill> --patch' or 'my-skills seed update --dry-run'\n";
 
     fn seeded_registry() -> Fixture {
         let fixture = Fixture::new();
@@ -84,6 +86,16 @@ mod doctor_report {
                 .assert()
                 .success(),
         )
+    }
+
+    fn write_seed_baseline(fixture: &Fixture, revision: &str, hash: &str) {
+        fixture.write(
+            "my-skills.toml",
+            &format!(
+                "{MANIFEST}[skills.cli-inventory]\nsource_type = 'builtin-seed'\n\
+                 source_revision = {revision:?}\nsource_hash = {hash:?}\n"
+            ),
+        );
     }
 
     #[test]
@@ -135,6 +147,8 @@ mod doctor_report {
                     "bundled_revision": bundled,
                     "installed_hash": installed_hash,
                     "bundled_hash": bundled_hash,
+                    "locally_modified": if status == "customized" { json!(true) } else { json!(null) },
+                    "can_update_cleanly": false,
                 })
             );
             let result = fixture
@@ -143,8 +157,9 @@ mod doctor_report {
                 .assert()
                 .success();
             let text = stdout(&result);
+            let hint = if status == "outdated" { SEED_HINT } else { "" };
             assert!(text.contains(&format!(
-                "\nSeeds:\n  cli-inventory  current ({bundled})\n  my-skills      {description}\n\nFull validation:"
+                "\nSeeds:\n  cli-inventory  current ({bundled})\n  my-skills      {description}\n{hint}\nFull validation:"
             )));
             assert!(text.find("\nConnections:").unwrap() < text.find("\nSeeds:").unwrap());
             assert_eq!(hash_directory(&canonical).unwrap(), installed_hash);
@@ -165,6 +180,8 @@ mod doctor_report {
             assert_eq!(row["skill"], name);
             assert_eq!(row["status"], "missing");
             assert_eq!(row.get("installed_hash"), Some(&Value::Null));
+            assert_eq!(row["locally_modified"], Value::Null);
+            assert_eq!(row["can_update_cleanly"], false);
             assert!(row.get("error").is_none());
         }
         let result = fixture
@@ -175,6 +192,7 @@ mod doctor_report {
         assert!(
             stdout(&result).contains("  my-skills      missing (expected directory under skills/)")
         );
+        assert!(stdout(&result).contains(SEED_HINT));
 
         fixture.write(
             "my-skills.toml",
@@ -187,6 +205,148 @@ mod doctor_report {
             .assert()
             .success();
         assert!(!stdout(&result).contains("\nSeeds:"));
+    }
+
+    #[test]
+    fn doctor_reports_clean_and_locally_modified_outdated_seeds() {
+        let fixture = seeded_registry();
+        let canonical = fixture.canonical("cli-inventory");
+        fixture.write(
+            "skills/cli-inventory/SKILL.md",
+            "Previously installed seed\n",
+        );
+        let clean_hash = hash_directory(&canonical).unwrap();
+        write_seed_baseline(&fixture, "1.0.0", &clean_hash);
+
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["status"], "outdated");
+        assert_eq!(row["installed_hash"], clean_hash);
+        assert_eq!(row["locally_modified"], false);
+        assert_eq!(row["can_update_cleanly"], true);
+
+        fixture.write(
+            "skills/cli-inventory/.omc/local.md",
+            "Ignored local notes\n",
+        );
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["installed_hash"], clean_hash);
+        assert_eq!(row["locally_modified"], false);
+        assert_eq!(row["can_update_cleanly"], false);
+
+        fixture.write("skills/cli-inventory/SKILL.md", "Edited seed\n");
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["status"], "outdated");
+        assert_ne!(row["installed_hash"], clean_hash);
+        assert_eq!(row["locally_modified"], true);
+        assert_eq!(row["can_update_cleanly"], false);
+    }
+
+    #[test]
+    fn doctor_treats_keep_local_as_locally_modified_across_revisions() {
+        let fixture = seeded_registry();
+        fixture.write("skills/cli-inventory/SKILL.md", "Reviewed local seed\n");
+        for (revision, expected) in [
+            (env!("CARGO_PKG_VERSION"), "customized"),
+            ("1.0.0", "outdated"),
+        ] {
+            write_seed_baseline(&fixture, revision, "keep-local");
+            let report = seed_report(&fixture);
+            let row = &report["seeds"][0];
+            assert_eq!(row["status"], expected);
+            assert_eq!(row["installed_revision"], revision);
+            assert_eq!(row["locally_modified"], true);
+            assert_eq!(row["can_update_cleanly"], false);
+        }
+    }
+
+    #[test]
+    fn doctor_uses_main_seed_metadata_and_checks_local_overrides() {
+        let fixture = seeded_registry();
+        let canonical = fixture.canonical("cli-inventory");
+        let bundled_hash = hash_directory(&canonical).unwrap();
+        fixture.write("skills/cli-inventory/SKILL.md", "Local edits\n");
+        let edited_hash = hash_directory(&canonical).unwrap();
+        write_seed_baseline(&fixture, "1.0.0", &bundled_hash);
+        fixture.write(
+            "my-skills.local.toml",
+            &format!(
+                "[skills.cli-inventory]\nsource_type = 'canonical'\n\
+                 source_revision = {:?}\nsource_hash = {edited_hash:?}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["skill"], "cli-inventory");
+        assert_eq!(row["status"], "outdated");
+        assert_eq!(row["installed_revision"], "1.0.0");
+        assert_eq!(row["installed_hash"], edited_hash);
+        assert_eq!(row["locally_modified"], true);
+        assert_eq!(row["can_update_cleanly"], false);
+
+        write_seed_baseline(&fixture, "1.0.0", &edited_hash);
+        let report = seed_report(&fixture);
+        let row = &report["seeds"][0];
+        assert_eq!(row["locally_modified"], false);
+        assert_eq!(row["can_update_cleanly"], false);
+    }
+
+    #[test]
+    fn seed_status_reports_the_same_seeds_as_doctor() {
+        let fixture = seeded_registry();
+        fs::remove_dir_all(fixture.canonical("my-skills")).unwrap();
+        let report = crate::common::json(fixture.command().args(["seed", "status", "--json"]));
+        assert_eq!(
+            report,
+            json!({
+                "registry": {"path": paths::display_path(&fixture.registry), "source": "env"},
+                "seeds": seed_report(&fixture)["seeds"],
+            })
+        );
+        let result = fixture
+            .command()
+            .args(["seed", "status"])
+            .assert()
+            .success();
+        let bundled = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            stdout(&result),
+            format!(
+                "Seeds:\n  cli-inventory  current ({bundled})\n  my-skills      missing (expected directory under skills/)\n{SEED_HINT}"
+            )
+        );
+        assert!(!fixture.canonical("my-skills").exists());
+    }
+
+    #[test]
+    fn seed_status_reports_an_empty_registry_without_creating_a_root_cache() {
+        let fixture = Fixture::repo();
+        fixture.write_manifest("\n[skills.cli-inventory]\nsource_type = 'canonical'\n");
+        let report = crate::common::json(
+            fixture
+                .command()
+                .env_remove("MY_SKILLS_ROOT")
+                .args(["seed", "status", "--json"]),
+        );
+        assert_eq!(
+            report,
+            json!({
+                "registry": {"path": paths::display_path(&fixture.registry), "source": "cwd"},
+                "seeds": [],
+            })
+        );
+        fixture
+            .command()
+            .env_remove("MY_SKILLS_ROOT")
+            .args(["seed", "status"])
+            .assert()
+            .success()
+            .stdout("No registered built-in seed skills found.\n");
+        assert!(!fixture.root_cache().exists());
     }
 
     #[test]
@@ -204,7 +364,10 @@ mod doctor_report {
         assert_eq!(row["skill"], "cli-inventory");
         assert_eq!(row["status"], "current");
         assert_eq!(row["installed_hash"], bundled_hash);
+        assert_eq!(row["installed_hash_lf"], bundled_hash);
         assert_eq!(row["bundled_hash"], bundled_hash);
+        assert_eq!(row["locally_modified"], false);
+        assert_eq!(row["can_update_cleanly"], false);
         assert_eq!(fs::read(&file).unwrap(), crlf.as_bytes());
     }
 

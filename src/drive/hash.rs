@@ -62,20 +62,25 @@ pub fn hash_directory(path: &Path) -> Result<String> {
     hash_directory_with(path, hash_file)
 }
 
+/// Lowercase hex SHA-256 of the supplied bytes after normalizing CRLF to LF.
+pub fn hash_bytes_lf(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if let Some(content) = line.strip_suffix(b"\r\n") {
+            hasher.update(content);
+            hasher.update(b"\n");
+        } else {
+            hasher.update(line);
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Hash a directory after normalizing CRLF to LF in each file's bytes.
 pub fn hash_directory_lf(path: &Path) -> Result<String> {
     hash_directory_with(path, |file| {
         let bytes = fs::read(file).map_err(|err| Error::io(file, err))?;
-        let mut hasher = Sha256::new();
-        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-            if let Some(content) = line.strip_suffix(b"\r\n") {
-                hasher.update(content);
-                hasher.update(b"\n");
-            } else {
-                hasher.update(line);
-            }
-        }
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(hash_bytes_lf(&bytes))
     })
 }
 

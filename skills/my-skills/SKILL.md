@@ -30,6 +30,10 @@ Keep account settings and secrets under `my-skills data-path <name>`.
   manifest, then sync or let Git hooks reconcile connections.
 - Run `my-skills validate <name> --json` after editing. Report display warnings
   so the owner can decide whether to change the canonical content.
+- Manage built-in seed skills (`cli-inventory`, `my-skills`) with
+  `my-skills seed status` and `my-skills seed diff <name> --patch`, then apply
+  updates safely with `my-skills seed update [--dry-run] [--force | --keep-local]`
+  (customized seeds are never overwritten silently).
 
 ## Apply changes and resolve conflicts
 
