@@ -18,6 +18,7 @@ Detailed reference for commands, registry lookup, install modes, safety checks, 
 | `my-skills bootstrap` | Prepare this machine from a cloned registry: connect enabled skills and install missing Git hooks (`--host <HOST>`, `--all`, `--mode link\|copy`, `--skip-skill-install`, `--no-hooks`, `--dry-run`). |
 | `my-skills set-root [PATH]` | Set the active registry root used when running outside a registry (`--dry-run`). |
 | `my-skills hooks <install\|uninstall\|status>` | Install, remove, or inspect the registry's managed Git hooks (`--dry-run` on `install`/`uninstall`). |
+| `my-skills seed <status\|diff\|update>` | Inspect, diff, or safely update registered built-in seed skills (`cli-inventory`, `my-skills`) against the CLI's bundled copies (`--patch`, `--force`, `--keep-local`, `--no-sync`, `--dry-run`, `--json`). |
 | `my-skills data-path <SKILL>` | Print a skill's machine-local data folder (`--create` to create it). |
 | `my-skills update` | Update the `my-skills` binary from GitHub Releases (`--check`, `--dry-run`, `--channel stable\|main`). |
 | `my-skills doctor` | Check your environment, hosts, active registry, Git hooks, and manifest, or clean stale records from `state.json` (`--quick`, `--no-update-check`, `--prune-stale`, `--dry-run`, `--json`). |
@@ -67,8 +68,8 @@ A path without `my-skills.toml` gives a usage error and exit `2`. `set-root` and
 
 If lookup picks a cwd registry other than the saved active registry:
 
-- **Read-only and preview commands** use the cwd registry for that run. Commands that load it for inspection or a preview, such as `validate`, `diff`, `import --dry-run`, and `sync --dry-run`, print a note to stderr.
-- **Commands that write** (`new`, `sync`, `enable`, `disable`, `import`, `bootstrap` without `--dry-run` (with `--skip-skill-install`, only when it installs hooks), and `hooks install`/`uninstall`) refuse with exit `2` before writing (`new --dry-run` also refuses an inactive cwd registry). Run from the active registry, select a registry for one command with `--root` or `MY_SKILLS_ROOT`, or switch permanently with `my-skills set-root <PATH>`.
+- **Read-only and preview commands** use the cwd registry for that run. Commands that load it for inspection or a preview, such as `validate`, `diff`, `seed status`, `seed diff`, `seed update --dry-run`, `import --dry-run`, and `sync --dry-run`, print a note to stderr.
+- **Commands that write** (`new`, `sync`, `enable`, `disable`, `import`, `seed update`, `bootstrap` without `--dry-run` (with `--skip-skill-install`, only when it installs hooks), and `hooks install`/`uninstall`) refuse with exit `2` before writing (`new --dry-run` also refuses an inactive cwd registry). Run from the active registry, select a registry for one command with `--root` or `MY_SKILLS_ROOT`, or switch permanently with `my-skills set-root <PATH>`.
 - Managed Git hooks (installed by `init-registry`, `bootstrap`, or `my-skills hooks install`) export `MY_SKILLS_ROOT` for their own registry; running `my-skills hooks run post-merge|post-rewrite|post-checkout` without `MY_SKILLS_ROOT` inside a non-active clone skips syncing with a warning instead of writing, and all four `post-*` hooks (`post-commit`, `post-merge`, `post-rewrite`, `post-checkout`) are no-ops in linked Git worktrees (`git worktree add`).
 - **Upgrading:** since v1.4.1 a hook run adds any managed hook that is missing, so after `my-skills update` the next commit or pull fills new hooks such as `post-commit`. Run `my-skills bootstrap` (or `my-skills hooks install`) to add them right away.
 
@@ -79,14 +80,14 @@ my-skills set-root /path/to/your/registry
 my-skills doctor
 ```
 
-On a machine with no saved active registry yet, only the **first real write** from a registry (`new`, `sync`, `enable`, `disable`, `import`, `bootstrap` unless `--dry-run` (with `--skip-skill-install`, only when it installs hooks), or `hooks install`/`uninstall`) saves that folder automatically so later commands work from anywhere. Read-only commands, `sync --check`, every `--dry-run`, and usage errors never write or change the saved active registry; previews print `would remember <path> as the active registry` instead. Run `my-skills doctor` and check the `Registry:` line whenever you want to be sure which registry a command will use.
+On a machine with no saved active registry yet, only the **first real write** from a registry (`new`, `sync`, `enable`, `disable`, `import`, `seed update`, `bootstrap` unless `--dry-run` (with `--skip-skill-install`, only when it installs hooks), or `hooks install`/`uninstall`) saves that folder automatically so later commands work from anywhere. Read-only commands, `sync --check`, every `--dry-run`, and usage errors never write or change the saved active registry; previews print `would remember <path> as the active registry` instead. Run `my-skills doctor` and check the `Registry:` line whenever you want to be sure which registry a command will use.
 
 ## JSON output
 
 JSON is UTF-8. On Windows, displayed paths strip `\\?\` and use `\`. The
 `registry` object in `skills`, `new`, `import`, `sync` (`--dry-run --json` and
-applied `--json`), `validate`, and `diff` has `path` and `source`. Source labels
-are `flag`, `env`, `cwd`, and `cache`.
+applied `--json`), `validate`, `diff`, and `seed status|diff|update` has `path`
+and `source`. Source labels are `flag`, `env`, `cwd`, and `cache`.
 
 ### Errors
 
@@ -331,13 +332,16 @@ quick JSON, `update` and `link_capability.kind` are `not_checked`.
 
 In full `doctor` (without `--quick`), when a manifest is loaded, `doctor`
 compares any registered built-in seed skills (`cli-inventory`, `my-skills` with
-empty or `"builtin-seed"` `source_type`, enabled or disabled) against the
-bundled seed hashes and reports `current`, `outdated`, `customized`, `missing`,
-or `error` (with CRLF-to-LF tolerance for Windows checkouts). Text output prints
-a `Seeds:` section when at least one built-in seed is registered, and JSON
-includes `seeds: [{skill, status, installed_revision, bundled_revision,
-installed_hash, bundled_hash, error?}]`. Doctor remains strictly read-only and
-never overwrites registry seed files.
+empty or `"builtin-seed"` `source_type` in `my-skills.toml`, enabled or
+disabled) against the bundled seed hashes and reports `current`, `outdated`,
+`customized`, `missing`, or `error` (with CRLF-to-LF tolerance for Windows
+checkouts). Text output prints a `Seeds:` section when at least one built-in
+seed is registered — including a `hint:` line pointing to `my-skills seed diff`
+and `my-skills seed update` when any seed is `outdated` or `missing` —
+and JSON includes `seeds: [{skill, status, installed_revision, bundled_revision,
+installed_hash, installed_hash_lf?, bundled_hash, locally_modified,
+can_update_cleanly, error?}]`. Doctor remains strictly read-only and never
+overwrites registry seed files.
 
 Both `doctor` and `doctor --quick` report catalog description cost per enabled
 host. Text output prints a `Catalog:` summary line (or `Catalog: no enabled hosts`),
@@ -403,6 +407,27 @@ leftover_paths}`, where each `pruned` entry has `{skill, host, mode, source,
 destination, reason, destination_exists}`. Rewriting `state.json` also discards
 any legacy `audit` fields left over from pre-v1.4 state files.
 
+## Built-in seeds (`my-skills seed`)
+
+`my-skills seed` manages the built-in starter skills bundled with the CLI (`cli-inventory` and `my-skills`) inside your registry without overwriting local customizations:
+
+- **`my-skills seed status [--json]`** (read-only): reports each registered built-in seed's `status` (`current`, `outdated`, `customized`, `missing`, or `error`), `installed_revision`, `bundled_revision`, `installed_hash`, optional `installed_hash_lf`, `bundled_hash`, `locally_modified` (`true`, `false`, or `null` when unverified), and `can_update_cleanly`. Text output also prints a `hint:` line pointing to `seed diff` / `seed update` whenever any seed is `outdated` or `missing`. Exits `0` on a valid manifest and `2` on usage/config errors.
+- **`my-skills seed diff <SKILL> [--patch] [--json]`** (read-only): compares the canonical registry directory (`a/`) against the CLI's bundled seed (`b/`), using CRLF-to-LF tolerance. `added` lists files an update would add, `removed` lists files an update would remove, and `modified` lists changed files. Works even if `source_type = "canonical"` in `my-skills.toml`. Exits `0` when identical, `1` when different or missing, and `2` on error.
+- **`my-skills seed update [SKILL...] [--dry-run] [--force] [--keep-local] [--no-sync] [--json]`**: safely updates clean built-in seeds in your registry and refreshes `source_type`, `source_revision`, and `source_hash` in `my-skills.toml`. Seeds edited since an older revision block (`block_seed_customized`), while seeds already customized at the current revision are skipped without error (`skip_customized`). A run with any blocked seed writes nothing (all-or-nothing) and exits `1`; a TOCTOU `plan_changed` abort or blocked immediate host sync also exits `1`. `--dry-run` exits `0` even when `blocked: true` (always check `blocked`, `applicable`, and `block_reasons`, which may include `edit_busy` or `inactive_registry` in preview). Usage, `unknown_skill`, `inactive_registry` (real run), and `state_busy` errors exit `2`. JSON returns `{registry, dry_run, applicable, blocked, actions, block_reasons}` (where each action has `{skill, action, forced, from_revision, to_revision, from_hash, to_hash, reason?, next_actions?}`), and real runs add `applied`, `actions[].result`, `summary`, `cleanup_warnings`, `synced`, and `next_actions` (including `review_git` in Git repos).
+
+### Clean upgrade detection and sticky `--keep-local`
+
+- **`source_hash` tracking:** `init-registry` and `seed update` record `source_hash = "sha256:..."` in `my-skills.toml`. Seed inspection always reads `source_type`, `source_revision`, and `source_hash` from the main `my-skills.toml` (never `my-skills.local.toml`) so machine-local overrides cannot forge a clean baseline or break idempotence; if `my-skills.local.toml` overrides any of those three keys, `seed update` blocks with `block_seed_local_override`.
+- **`KNOWN_CLEAN_SEED_HASHES`:** Registries created by `v1.4.0`–`v1.5.3` (before `source_hash` was written) are recognized by their historical bundled hashes and upgrade cleanly (`locally_modified: false`, `can_update_cleanly: true`) unless the seed has untracked entries, is a symlinked directory, or has a local override. Registries seeded by the Python `0.4.x` line are deliberately unverified (`locally_modified: null`, `can_update_cleanly: false`) and require diff review plus `--force` or `--keep-local`.
+- **Sticky `--keep-local`:** Passing `--keep-local` records `source_hash = "keep-local"` and `source_revision = "<bundled>"` in `my-skills.toml` without touching seed files. A `keep-local` seed is always treated as locally customized (`locally_modified: true`, `can_update_cleanly: false`), is never auto-overwritten on future versions even if its bytes match a historical hash, and is skipped by the `my-skills update` post-upgrade tip. Unmodified `current` seeds are not marked `keep-local`.
+- **Untracked entries and missing seeds:** Non-benign entries ignored by content hashing — `.git`, symlinks, other ignored directories (such as `.omc`), special files, and unexpected empty directories — block clean updates; benign OS/runtime caches (`__pycache__`, `.DS_Store`, `Thumbs.db`, `*.pyc`) are safe to drop on replace. Bare `my-skills seed update` never silently recreates a deleted seed (`block_seed_missing`); explicitly naming `<SKILL>` restores it.
+
+### `--force` scope, rollback, locking, and post-`update` tip
+
+- **`--force` scope:** Unlike `sync --force`, bare `my-skills seed update --force` (with no skill names) is allowed because built-in seeds are at most 2 (`cli-inventory`, `my-skills`), while `block_reasons[].next_actions` still targets a single skill (`my-skills seed update <skill> --force`). `--force` overrides `block_seed_customized`, `block_seed_unverified`, and `block_seed_untracked_entries`, but **never** overrides a symlinked seed directory (`block_seed_symlink`), non-directories (`block_seed_not_dir`), nested `.git` (`block_seed_nested_git`), read errors (`block_seed_error`), local overrides (`block_seed_local_override`), or uneditable manifests (`block_seed_manifest_uneditable`).
+- **All-or-nothing rollback and locking:** `seed update` acquires `my-skills.toml.edit-lock` (`EditLock`), re-verifies active-root eligibility and the plan to guard against TOCTOU races, then acquires `state.json.lock` (`StateLock`) so concurrent `sync` cannot read half-swapped seed files. It stages replacement directories outside `skills/` (under `skills_dir.parent()`), preserves Unix executable bits (`0o111`), re-hashes each target right before swap, and commits `my-skills.toml` only after all directory swaps succeed. If any swap or the manifest commit fails, all prior swaps roll back in reverse; backups are deleted only after both swaps and commit succeed (and kept intact with exact paths reported if rollback itself fails). Both locks are released strictly before immediate host sync runs for updated or restored enabled skills (pass `--no-sync` to skip immediate sync; `--keep-local` does not sync).
+- **Post-`my-skills update` tip:** After `my-skills update` installs a newer semver release (never on `--check` or `--dry-run`), it quietly checks the active registry and prints a 1-line note if any non-`keep-local` built-in seed has an older or missing `source_revision`, suggesting `my-skills seed update --dry-run`.
+
 ## Link or copy
 
 New registries connect skills using links by default (symlinks on macOS and Linux, directory junctions on Windows). With a link, edits to `skills/<name>/` show up in every linked agent right away, and pruning removes only the link.
@@ -445,7 +470,7 @@ my-skills sync --host codex --mode link
 - **Locally edited copies are protected by default.** If you edit a copied skill inside a host folder, `sync` flags it and leaves your edits untouched unless you explicitly run `my-skills sync <SKILL> --force`.
 - **Failed installs roll back.** Each write stages in a temporary folder and swaps into place. If the swap or saving the install state fails, `my-skills` rolls back so you can fix the cause and re-run cleanly. When a committed update, conversion, removal, or `import` succeeds but deleting the temporary backup fails, `my-skills` prints a `warning: cleanup could not remove ...` diagnostic to stderr and keeps the committed result.
 - **Staged copy snapshots, late-edit protection, and shared destinations.** Copy installs, refreshes, link fallbacks, and `link` → `copy` conversions validate and stage from one private check snapshot per skill onto the destination volume. If the canonical skill is edited after the snapshot is taken, the originally checked bytes are installed and the copy is left `STALE`. Updates and conversions away from copy mode also re-hash the installed host directory immediately before moving it aside; if a late host edit changed the digest, that item returns `CONFLICT` (exit `1`), preserves the host edit, and leaves its record untouched. Compatible shared-destination copy aliases across hosts apply once and record all hosts, while incompatible mode aliases isolate and block only that conflicting group. Single-host `sync` blocks with `SHARED_DESTINATION` (`shared_destination`, exit `1`) before writing if a planned `Remove`, `Update`, or `Convert` would alter or delete an entry shared by an unselected recorded peer; pruning one peer while another keeps or refreshes the shared entry succeeds and leaves the shared tree intact until the last peer is removed.
-- **Writer locking (`state.json.lock` and `root.lock`).** Writing commands (`sync`, `bootstrap`, `import --from`, `doctor --prune-stale`, and hook-triggered sync) serialize on `state.json.lock` beside `state.json` (`import --from` acquires `my-skills.toml.edit-lock` first, then `state.json.lock`). After about one second of contention, stderr prints `Waiting for another my-skills command to finish...` once. The wait is capped at 30 seconds; on timeout, writers fail with `error: state is busy: <path>` and exit `2` (`state_busy` in JSON), while `post-*` Git hooks warn on stderr and exit `0` so Git finishes. Implicit active-root writes re-check eligibility under `root.lock` after acquiring `state.json.lock` so a newer `set-root` selection is preserved with a stderr note; explicit `set-root` propagates `root.lock` and write errors (exit `2`). The `MY_SKILLS_STATE_LOCK_TIMEOUT_MS` environment variable is test-only and overrides the wait up to 30 seconds. Readers stay unlocked.
+- **Writer locking (`state.json.lock` and `root.lock`).** Writing commands (`sync`, `bootstrap`, `import --from`, `seed update`, `doctor --prune-stale`, and hook-triggered sync) serialize on `state.json.lock` beside `state.json` (`import --from` and `seed update` acquire `my-skills.toml.edit-lock` first, then `state.json.lock`; `seed update` releases both locks before immediate host sync). After about one second of contention, stderr prints `Waiting for another my-skills command to finish...` once. The wait is capped at 30 seconds; on timeout, writers fail with `error: state is busy: <path>` and exit `2` (`state_busy` in JSON), while `post-*` Git hooks warn on stderr and exit `0` so Git finishes. Implicit active-root writes re-check eligibility under `root.lock` after acquiring `state.json.lock` so a newer `set-root` selection is preserved with a stderr note; explicit `set-root` propagates `root.lock` and write errors (exit `2`). The `MY_SKILLS_STATE_LOCK_TIMEOUT_MS` environment variable is test-only and overrides the wait up to 30 seconds. Readers stay unlocked.
 
 Install state is stored locally per machine (under `$XDG_STATE_HOME` or `~/.local/state/my-skills/`) and is never committed to Git.
 
