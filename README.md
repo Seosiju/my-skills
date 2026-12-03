@@ -131,6 +131,18 @@ On Windows, links are directory junctions. Antigravity CLI doesn't see
 junctions, so connect it with copies there
 ([how](docs/reference.md#antigravity-cli-agy)).
 
+## Why my-skills?
+
+If you only have one skill on one machine, copying files works. Once you maintain
+a set of `SKILL.md` skills across multiple coding agents or machines, manual
+approaches drift quickly:
+
+| Approach | Single source of truth | Drift & conflict detection | `SKILL.md` validation | Cross-OS (macOS / Linux / Windows) | Multi-machine sync |
+|---|---|---|---|---|---|
+| Copying into each agent folder | No (edits diverge) | No | No | Manual | Manual |
+| Manual `ln -s` / dotfiles scripts | Yes | No (broken or overwritten links) | No | Separate Windows handling | Custom scripts |
+| **my-skills** | Yes (one Git registry) | Yes (stops before overwriting local edits) | Yes (pre-commit & `validate`) | Built-in (symlinks, junctions, copies) | Built-in (`git pull` hook) |
+
 ## More
 
 - [Reference](docs/reference.md): every command, links vs. copies, how my-skills

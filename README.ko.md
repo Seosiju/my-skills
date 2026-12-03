@@ -123,6 +123,17 @@ clone한 폴더에서 `my-skills bootstrap`을 한 번 실행하세요. 이때 G
 Windows에서는 링크 대신 디렉터리 junction을 씁니다. Antigravity CLI는 junction을
 인식하지 못하므로 Windows에서는 복사로 연결합니다([방법](docs/reference.md#antigravity-cli-agy)).
 
+## 왜 my-skills를 쓰나요?
+
+기기 하나에서 스킬 하나만 쓴다면 파일 복사로도 충분합니다. 하지만 여러 코딩 에이전트나
+여러 기기에서 `SKILL.md` 스킬을 함께 관리하기 시작하면 수동 방식은 금방 어긋납니다.
+
+| 방식 | 단일 원본 관리 | 변경·충돌 감지 | `SKILL.md` 검증 | OS 호환 (macOS / Linux / Windows) | 여러 기기 동기화 |
+|---|---|---|---|---|---|
+| 에이전트 폴더마다 복사 | 아니오 (수정 시 어긋남) | 없음 | 없음 | 수동 | 수동 |
+| 수동 `ln -s` / dotfiles 스크립트 | 예 | 없음 (링크 깨짐·덮어쓰기) | 없음 | Windows 별도 처리 필요 | 직접 스크립트 작성 |
+| **my-skills** | 예 (Git 레지스트리 하나) | 예 (로컬 수정본 덮어쓰기 방지) | 예 (커밋 전 검사·`validate`) | 기본 지원 (symlink·junction·복사) | 기본 지원 (`git pull` hook) |
+
 ## 더 보기
 
 - [참고 문서](docs/reference.md)(영문): 전체 명령, 링크와 복사, 레지스트리를 찾는 순서,

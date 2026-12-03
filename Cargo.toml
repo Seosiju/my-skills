@@ -1,11 +1,14 @@
 [package]
 name = "my-skills"
 version = "1.5.4"
-description = "Personal skill drive: one canonical skill registry, linked into every agent host."
+description = "Manage your Agent Skills (SKILL.md) in one Git repo and sync them across Claude Code, Codex, and other coding agents."
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/Seosiju/my-skills"
+keywords = ["agent-skills", "claude-code", "codex", "cli", "dotfiles"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "my_skills"
